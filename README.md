@@ -212,9 +212,9 @@ dsh-workbench/
 
 ### 4.2 安装步骤
 
-两种方式选一种，装完都要跑一次安装器。
+三种方式选一种，装完都要跑一次安装器。Windows 上把 `~/.dsh` 换成 `%USERPROFILE%\.dsh`。
 
-**方式一：用 DSH 自己的命令装（推荐）**
+**方式一：用 DSH 自己的命令装（最省事）**
 
 ```bash
 dsh plugin --profile desktop add dsh-moyu-workbench
@@ -222,10 +222,27 @@ cd ~/.dsh/profiles/desktop/node_modules/dsh-moyu-workbench
 python install.py
 ```
 
-Windows 上把 `~/.dsh` 换成 `%USERPROFILE%\.dsh`。
-这样装完就不用再手动挂载，安装器第 5 步会直接显示已挂载。
+它会从 npm 取包、装进 profile，并**自动注册到 `dsh.profile.bundles`**。
+所以装完就能用，不用再手动挂载，安装器第 5 步会显示「已挂载」。
 
-**方式二：下载压缩包解压**
+**方式二：用 npm 装**
+
+```bash
+cd ~/.dsh/profiles/desktop
+npm install dsh-moyu-workbench
+python node_modules/dsh-moyu-workbench/install.py
+```
+
+npm 只负责把文件下载下来，**不会注册 bundles**。安装器第 5 步会明确指出差哪一行；
+也可以补跑一次方式一的命令，它会帮你补上。
+
+国内下载慢可以走镜像：
+
+```bash
+npm install dsh-moyu-workbench --registry=https://registry.npmmirror.com
+```
+
+**方式三：下载压缩包解压**
 
 从仓库根目录或 Releases 下载 zip，解压到任意目录：
 
@@ -234,7 +251,7 @@ cd dsh-workbench-0.2.7
 python install.py
 ```
 
-安装器会检查有没有挂载到 DSH，没挂载会打印具体怎么做。
+这种方式装完一定需要挂载，安装器会打印完整步骤。
 
 **安装器参数**
 
