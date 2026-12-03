@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""一键安装 dsh-workbench。全部自动化，用户只需运行一次。
+"""一键安装本插件。全部自动化，用户只需运行一次。
 
     python install.py            # 自动完成所有步骤
     python install.py --check    # 只检查环境，不改任何东西
@@ -8,7 +8,7 @@
 
 会自动做的事：
     1. 检查 Python 版本与必需目录
-    2. 初始化数据库（10 张业务表）
+    2. 迁移旧版数据（包名变更后）、初始化数据库（10 张业务表）
     3. 安装依赖技能（包内自带，复制即可）
     4. 生成 client.js（界面代码，需先装完技能才能扫出技能库）
     5. 检查 DSH 插件挂载情况，给出精确的下一步指令
@@ -25,6 +25,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import unicodedata
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,21 @@ TOOLS = os.path.join(HERE, "tools")
 PY = sys.executable
 # 只有 Windows 用 mklink /J 建目录联接；macOS / Linux 走 ln -sfn。
 IS_WIN = platform.system() == "Windows"
+
+
+def pkg_name():
+    """当前包名，从 package.json 读。
+
+    为什么不在代码里写死：同一个 install.py 要同时服务于两个名字 ——
+    仓库安装是 dsh-workbench，npm 发布版是 dsh-moyu-workbench。
+    写死任何一个，另一个环境的安装指令和横幅就是错的。
+    """
+    try:
+        import json
+        with io.open(os.path.join(HERE, "package.json"), encoding="utf-8") as f:
+            return (json.load(f).get("name") or "").strip() or "dsh-workbench"
+    except Exception:
+        return "dsh-workbench"
 
 
 def say(msg):
@@ -59,6 +75,97 @@ def run(script, *args, fatal=True):
     return r.returncode == 0, out
 
 
+def _detect_mount():
+    """本插件是否已经装进某个 DSH profile，并注册到 bundles。
+
+    返回 (状态, profile 名) 或 None：
+      "mounted" —— 在 <profile>/node_modules/<包名> 下，且 bundles 里有它 → 启动即加载
+      "linked"  —— 位置对，但 bundles 还没注册 → 只差一行
+    """
+    here = os.path.abspath(HERE)
+    nm = os.path.dirname(here)
+    if os.path.basename(nm) != "node_modules":
+        return None                      # 不是标准的 profile 安装布局
+    profile = os.path.dirname(nm)
+    manifest = os.path.join(profile, "package.json")
+    if not os.path.isfile(manifest):
+        return None
+    try:
+        import json
+        with io.open(manifest, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    pkg = pkg_name()
+    bundles = ((data.get("dsh") or {}).get("profile") or {}).get("bundles") or []
+    deps = data.get("dependencies") or {}
+    if pkg in bundles:
+        return ("mounted", os.path.basename(profile))
+    if pkg in deps or os.path.basename(here) == pkg:
+        return ("linked", os.path.basename(profile))
+    return None
+
+
+def _migrate_old_workspace():
+    """包名变更后，把旧安装目录里的用户数据搬过来。
+
+    背景：npm 包名是 dsh-moyu-workbench，早期的仓库安装叫 dsh-workbench。
+    tools/ws_path.py 的规则是「安装环境下工作区 = 插件目录自己」，所以包名一换，
+    工作区路径也跟着换 —— 老用户升级后看到的是一个空工作台（数据没丢，读不到）。
+
+    这里在初始化数据库之前，扫描同级目录里属于本插件的其他安装，把它的
+    workbench/ drafts/ image-studio/ 搬过来。判据是「有 tools/ws_path.py，
+    且有非空的 workbench/workbench.db」，所以不会误伤 node_modules 里的别的包。
+
+    只搬用户数据，不搬代码；目标已存在的文件一律不覆盖，可反复执行。
+    """
+    if os.environ.get("DSH_WORKBENCH_HOME", "").strip():
+        return []                      # 用户显式指定了工作区，不擅自搬
+    parent = os.path.dirname(HERE)
+    if not os.path.isdir(parent):
+        return []
+    cands = []
+    for name in sorted(os.listdir(parent)):
+        if name.startswith(".") or name.startswith("_"):
+            continue
+        path = os.path.join(parent, name)
+        if not os.path.isdir(path) or os.path.abspath(path) == os.path.abspath(HERE):
+            continue
+        if not os.path.isfile(os.path.join(path, "tools", "ws_path.py")):
+            continue                   # 不是本插件的另一个安装
+        db = os.path.join(path, "workbench", "workbench.db")
+        if not (os.path.isfile(db) and os.path.getsize(db) > 0):
+            continue                   # 空库不算，免得把新装的覆盖成空
+        cands.append((path, os.path.getsize(db)))
+    if not cands:
+        return []
+    cands.sort(key=lambda x: -x[1])    # 有多个就挑库最大的（最可能真在用）
+    old, size = cands[0]
+    moved = []
+    for sub in ("workbench", "drafts", "image-studio"):
+        src = os.path.join(old, sub)
+        if not os.path.isdir(src):
+            continue
+        dst = os.path.join(HERE, sub)
+        os.makedirs(dst, exist_ok=True)
+        n = 0
+        for child in os.listdir(src):
+            s = os.path.join(src, child)
+            d = os.path.join(dst, child)
+            if os.path.exists(d):
+                continue               # 已存在的不覆盖
+            try:
+                shutil.move(s, d)
+                n += 1
+            except Exception as e:      # noqa: BLE001
+                say(f"⚠️ {sub}/{child} 迁移失败：{e}")
+        if n:
+            moved.append((sub, n))
+    if moved:
+        say(f"旧数据来自 {old}（库 {size // 1024} KB）")
+    return moved
+
+
 def main():
     check_only = "--check" in sys.argv
     no_net = "--no-net" in sys.argv or "--offline" in sys.argv
@@ -66,7 +173,9 @@ def main():
 
     print()
     print("  ╔══════════════════════════════════════════════════╗")
-    print("  ║   dsh-workbench · 墨鱼创作工作台  一键安装       ║")
+    _inner = f"   {pkg_name()} · 墨鱼创作工作台  一键安装"
+    _pad = 50 - sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in _inner)
+    print("  ║" + _inner + " " * max(0, _pad) + "║")
     print("  ╚══════════════════════════════════════════════════╝")
     print(f"  安装目录: {HERE}")
     print(f"  时间:     {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -107,8 +216,15 @@ def main():
         say("（--check 模式，不做任何改动）")
         return 0
 
-    # ── 2. 初始化数据库 ──
-    step(2, "初始化数据库")
+    # ── 2. 迁移旧版数据 + 初始化数据库 ──
+    step(2, "迁移旧版数据 / 初始化数据库")
+    moved = _migrate_old_workspace()
+    if moved:
+        desc = "、".join(f"{s}/（{n} 项）" for s, n in moved)
+        say(f"✅ 已迁移旧版数据：{desc}")
+        report.append(f"数据迁移：{desc}")
+    else:
+        say("没有需要迁移的旧数据")
     ok1, out1 = run("image-db.py", "init")
     ok2, out2 = run("workbench-db.py", "init")
     # 设置项要预置骨架，否则设置页是空白、POST 全被跳过（set-settings 只更新已存在的 key）。
@@ -253,27 +369,47 @@ def main():
         say("❌ 缺少 cordis.patch.yml")
         mount_ok = False
 
+    mounted = False
     if mount_ok:
+        state = _detect_mount()
+        if state and state[0] == "mounted":
+            mounted = True
+            say("")
+            say(f"✅ 已挂载到 profile「{state[1]}」，DSH 启动时会加载它。")
+            say("   完全退出 DSH 再启动（托盘也退），左侧栏就会出现「墨鱼创作工作台」。")
+            report.append(f"挂载：已注册到 profile「{state[1]}」")
+        elif state and state[0] == "linked":
+            mounted = True
+            say("")
+            say(f"⚠️ 文件已在 profile「{state[1]}」里，但 bundles 还没注册。")
+            say(f'   在它的 package.json 里把 "{pkg_name()}" 追加进 dsh.profile.bundles，')
+            say(f"   或者直接跑：dsh plugin --profile {state[1]} add {pkg_name()}")
+            report.append(f"挂载：文件就位，bundles 未注册（profile「{state[1]}」）")
+
+    if mount_ok and not mounted:
         say("")
-        say("这个插件需要 DSH 加载才生效。挂载三步：")
+        say("这个插件需要 DSH 加载才生效。最省事的一条命令：")
+        say(f"   dsh plugin --profile desktop add {pkg_name()}")
+        say("")
+        say("也可以手动挂载，三步：")
         say("")
         say("  1) 完全退出 DSH（托盘也退，任务管理器确认无进程）")
         say("     运行中的 DSH 会占用 profile 目录，不停掉下一步会写文件失败")
         say("")
         say("  2) 改 profile 的 package.json（两处）：")
-        say("     dependencies 加  \"dsh-workbench\": \"link:" + HERE.replace("\\", "/") + "\"")
-        say("     dsh.profile.bundles 追加 \"dsh-workbench\"")
+        say(f'     dependencies 加  "{pkg_name()}": "link:' + HERE.replace("\\", "/") + '"')
+        say(f'     dsh.profile.bundles 追加 "{pkg_name()}"')
         say("")
         say("  3) 建链接（二选一）：")
         say("     A) 在 profile 目录跑 pnpm install（各平台通用，推荐）")
         say("     B) 免 pnpm（本插件零运行时依赖，手动建软链）：")
         if IS_WIN:
-            say("        cmd /c mklink /J \"%USERPROFILE%\\.dsh\\profiles\\desktop\\node_modules\\dsh-workbench\" \"" + HERE + "\"")
+            say("        cmd /c mklink /J \"%USERPROFILE%\\.dsh\\profiles\\desktop\\node_modules\\" + pkg_name() + "\" \"" + HERE + "\"")
         else:
             say("        mkdir -p ~/.dsh/profiles/desktop/node_modules")
-            say("        ln -sfn \"" + HERE + "\" ~/.dsh/profiles/desktop/node_modules/dsh-workbench")
+            say("        ln -sfn \"" + HERE + "\" ~/.dsh/profiles/desktop/node_modules/" + pkg_name())
         say("")
-        say("  装完启动 DSH，左侧栏会出现「公众号工作台」与「生图工作台」。")
+        say(f"  装完启动 DSH，左侧栏会出现「墨鱼创作工作台」入口。")
         say("")
         if IS_WIN:
             say("  若 pnpm 报 [EPERM] rename ...package.json：不是权限坏了，是文件被占用。")

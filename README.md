@@ -1,6 +1,6 @@
 # dsh-moyu-workbench · 墨鱼创作工作台
 
-**当前版本：`0.2.7`**
+**当前版本：`0.2.7`**　[![npm](https://img.shields.io/npm/v/dsh-moyu-workbench.svg)](https://www.npmjs.com/package/dsh-moyu-workbench)
 
 DeepSeek Harness（DSH）桌面端插件，给公众号作者用：从找选题到发进草稿箱，一条龙。
 
@@ -206,11 +206,37 @@ dsh-workbench/
 |-|-|
 |系统|Windows / macOS / Linux|
 |Python|3.9 或更高（安装器会自检）|
-|DSH|桌面端已安装并至少启动过一次|
+|DSH|桌面端已安装并至少启动过一次（自带 Node，无需另装）|
 |磁盘|约 120 MB（含技能库）|
 |网络|安装阶段不需要；使用抓数、配图功能时需要|
 
 ### 4.2 安装步骤
+
+两种方式选一种，装完都要跑一次安装器。
+
+**方式一：用 DSH 自己的命令装（推荐）**
+
+```bash
+dsh plugin --profile desktop add dsh-moyu-workbench
+cd ~/.dsh/profiles/desktop/node_modules/dsh-moyu-workbench
+python install.py
+```
+
+Windows 上把 `~/.dsh` 换成 `%USERPROFILE%\.dsh`。
+这样装完就不用再手动挂载，安装器第 5 步会直接显示已挂载。
+
+**方式二：下载压缩包解压**
+
+从仓库根目录或 Releases 下载 zip，解压到任意目录：
+
+```bash
+cd dsh-workbench-0.2.7
+python install.py
+```
+
+安装器会检查有没有挂载到 DSH，没挂载会打印具体怎么做。
+
+**安装器参数**
 
 ```bash
 python install.py            # 自动完成全部步骤
@@ -218,10 +244,10 @@ python install.py --check    # 只检查环境，不做任何改动
 python install.py --no-net   # 跳过上游补下载（技能随包分发，通常用不到）
 ```
 
-安装器会依次完成：
+**安装器会依次完成：**
 
 1. 检查 Python 版本与必需目录
-2. 初始化数据库（10 张业务表）并预置设置项
+2. 迁移旧版数据（装过旧包名 `dsh-workbench` 的话）、初始化数据库（10 张业务表）并预置设置项
 3. 安装依赖技能到 `$DSH_HOME/skills/`
 4. 生成 `lib/client.js`（界面代码）
 5. 检查插件是否已挂载到 DSH；没挂载会打印具体怎么做
