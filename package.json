@@ -1,7 +1,7 @@
 {
   "name": "dsh-moyu-workbench",
   "version": "0.3.0",
-  "private": true,
+  "private": false,
   "description": "墨鱼创作工作台 · 公众号选题→写稿→审稿→排版→配图→发布，加绘图工作台",
   "type": "module",
   "main": "lib/index.js",
@@ -61,5 +61,22 @@
     "react": {
       "optional": true
     }
-  }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wm-1688/dsh-workbench.git"
+  },
+  "homepage": "https://github.com/wm-1688/dsh-workbench#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "wechat",
+    "official-account",
+    "content-creation"
+  ]
 }
