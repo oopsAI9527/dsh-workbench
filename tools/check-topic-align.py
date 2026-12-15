@@ -13,51 +13,59 @@
     materials 里也带给了 Agent。但**没有任何环节验证文章用了没有**。
     v11 的选题写「我妈天天转发长寿文章」，正文里「我妈」一次没出现。
 
-查法：
-    对每个字段，从选题原文里抽出「有辨识度的词」（人称、具体对象、动作），
-    再检查正文里有没有出现。命中率低就报警，由 Agent 判断要不要改。
+查法（2026-11-23 重写）：
+    旧版用固定正则（亲属称谓+文章/视频+转发/刷到），覆盖率极低，
+    绝大多数读者三问直接跳过。
+
+    新版用通用实义词 n-gram 方法：
+      ① 从读者三问原文里提取 2-4 字中文实义片段（滑窗切词）
+      ② 过滤停用词和纯虚词
+      ③ 检查正文里有没有出现这些片段
+      ④ 命中率 < 30% 就报警
 
     这不是精确语义匹配——只是一个提醒器。查出来不一定错（比如角度换了），
     但每一条都该被看见。
 """
 import io
-import json
 import os
 import re
-import sqlite3
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PLUGIN = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
-import ws_path  # noqa: E402
+from check_context import draft_context, NOT_APPLICABLE
 
-WORKSPACE = ws_path.ensure_workspace(PLUGIN)
-DB = os.path.join(WORKSPACE, "workbench", "workbench.db")
-
-# 抽取「有辨识度」的片段：人称词、具体名词、动作
-SIGNAL = re.compile(
-    r"(我[妈爸哥姐弟妹朋友同事]{1,2}|[\u4e00-\u9fff]{2,4}(?:文章|秘方|视频|新闻|热搜)"
-    r"|[\u4e00-\u9fff]{2,3}(?:转发|刷到|点开|看到|相信|怀疑))"
+# 停用词：纯虚词、代词、助词、连词、常见无实义片段
+STOP = set(
+    "的了是在有和就都而及与或一个不也很还又更这那之为于从到把被让当对因为所以如果虽然但是不过"
+    "可以需要应该已经正在没有自己我们你们他们它们什么怎么为什么哪些哪个多少几件个条次天年月日"
+    "事情问题办法方法方式原因结果情况状态时候东西内容是否能否别只盯就做别别再又再"
+    "读者文章正文选题方向角度切入观点承诺收益收获转发分享点开看完读完理解知道"
+    "这个那个一种一些这样那样如此非常特别比较更加最很挺蛮"
 )
 
 
-def load_topic(draft_dir):
-    name = os.path.basename(os.path.normpath(draft_dir))
-    conn = sqlite3.connect(DB)
-    conn.row_factory = sqlite3.Row
-    draft = None
-    for r in conn.execute("SELECT id, topic_id, path FROM drafts"):
-        p = (r["path"] or "").rstrip("/")
-        if p and os.path.basename(p) == name:
-            draft = r
-            break
-    if not draft or not draft["topic_id"]:
-        conn.close()
-        return None
-    t = conn.execute("SELECT * FROM topics WHERE id=?", (draft["topic_id"],)).fetchone()
-    conn.close()
-    return t
+def extract_signals(text, min_len=2, max_len=4):
+    """从文本里提取有辨识度的实义片段（2-4 字滑窗）。
+
+    借鉴 find_similar_bench 的切词方法，但针对短句优化：
+    - 读者三问通常 10-40 字，实义词密度高
+    - 去掉标点和空白后滑窗
+    - 过滤纯停用词片段
+    """
+    s = re.sub(r"[^\u4e00-\u9fff]", "", text or "")
+    if len(s) < min_len:
+        return set()
+    toks = set()
+    for w in range(min_len, max_len + 1):
+        for i in range(0, len(s) - w + 1):
+            seg = s[i:i + w]
+            # 跳过纯停用词
+            if seg in STOP:
+                continue
+            # 跳过全是单字停用词的组合
+            if all(c in STOP for c in seg):
+                continue
+            toks.add(seg)
+    return toks
 
 
 def check(draft_dir):
@@ -68,10 +76,10 @@ def check(draft_dir):
     body = io.open(md, encoding="utf-8").read()
     name = os.path.basename(os.path.normpath(draft_dir))
 
-    t = load_topic(draft_dir)
+    _, t = draft_context(draft_dir)
     if not t:
         print(f"  ⚠️  {name}: 数据层没有关联选题，跳过")
-        return []
+        return None
 
     FIELDS = [
         ("reader_why_click", "读者为什么点"),
@@ -79,21 +87,28 @@ def check(draft_dir):
         ("reader_why_share", "为什么会转发"),
     ]
     problems = []
+    compared = 0
     for key, label in FIELDS:
-        val = t[key]
+        val = t.get(key)
         if not val:
             continue
-        sigs = set(SIGNAL.findall(val))
-        # 没有可识别信号就跳过（字段写得太抽象，没法查）
+        sigs = extract_signals(val)
+        # 没有可识别信号就跳过（字段写得太抽象或太短，没法查）
         if not sigs:
             continue
+        compared += 1
         hit = [x for x in sigs if x in body]
         rate = len(hit) / len(sigs)
         if rate < 0.3:
+            # 只展示前 5 个命中的，避免输出过长
+            hit_show = "、".join(sorted(hit, key=len, reverse=True)[:5]) if hit else "无"
             problems.append(
                 f"{label} 未落地（原句「{val[:34]}…」，"
-                f"正文只命中 {len(hit)}/{len(sigs)} 个信号：{'、'.join(hit) if hit else '无'}）")
+                f"正文只命中 {len(hit)}/{len(sigs)} 个信号：{hit_show}）")
 
+    if not compared:
+        print("  不适用：关联选题没有可比对的读者信号")
+        return None
     mark = "OK " if not problems else "XX "
     print(f"  {mark}{name:<34} 选题#{t['id']}")
     for p in problems:
@@ -113,8 +128,10 @@ def main():
     print("  选题对齐检查（文章有没有用上读者三问）")
     print("  " + "=" * 70)
     bad = 0
+    skipped = False
     for d in dirs:
         r = check(d)
+        skipped |= r is None
         if r:
             bad += 1
     print()
@@ -122,7 +139,7 @@ def main():
     print()
     print("  说明：查出来不一定错（如角度换了、或该字段本来就不适合本篇）。")
     print("        但每一条都该被看见——选题白设计了才是真浪费。")
-    return 1 if bad else 0
+    return 1 if bad else NOT_APPLICABLE if skipped else 0
 
 
 if __name__ == "__main__":

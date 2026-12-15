@@ -189,8 +189,8 @@ def main():
     words = list(dict.fromkeys(words))
     if failed == len(chunks):
         print(f"\n  ② ❌ 全部 {len(chunks)} 块都失败了：{first_err}")
-        print("     （这项没查成，不等于通过）")
-        return 1
+        print("     （这项未核验）")
+        return 4
 
     if filename_only := failed:
         print(f"     （{filename_only}/{len(chunks)} 块失败，结果可能不全）")
@@ -220,7 +220,7 @@ def main():
     print(f"     红狐库的类型标记：{sorted(types) if types else '（接口未返回）'}")
 
     print("\n  ⛔ 本工具不阻断定稿（理由见文件头：该库对评论类文章误报率高）。")
-    return 0
+    return 4 if failed else 5 if hits or words else 0
 
 
 if __name__ == "__main__":

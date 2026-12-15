@@ -1,8 +1,8 @@
-# dsh-workbench · 墨鱼创作工作台
+# dsh-moyu-workbench · 墨鱼创作工作台
 
 > 一个跑在 [DSH](https://github.com/deepseek-ai) 里的墨鱼创作工作台。从选题、写稿、审稿、排版到配图，把一条完整的创作流水线装进一个界面。
 
-[![版本](https://img.shields.io/badge/version-0.2.7-blue)]()
+[![版本](https://img.shields.io/badge/version-0.3.0-blue)]()
 [![Python](https://img.shields.io/badge/python-3.9%2B-brightgreen)]()
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)]()
 
@@ -67,8 +67,8 @@
 
 ```bash
 # 1. 解压
-unzip dsh-workbench-0.2.7.zip
-cd dsh-workbench-0.2.7
+unzip dsh-moyu-workbench-0.3.0.zip
+cd dsh-moyu-workbench-0.3.0
 
 # 2. 一键安装（会自动装插件依赖的技能）
 python install.py
@@ -98,7 +98,7 @@ python install.py --check
 把这句话发给 AI：
 
 ```
-安装 dsh-workbench 插件，目录是 <安装目录>，它靠 cordis.patch.yml 注册，装完重启 DSH
+安装 dsh-moyu-workbench 插件，目录是 <安装目录>，它靠 cordis.patch.yml 注册，装完重启 DSH
 ```
 
 **方式 B：手动**
@@ -112,7 +112,7 @@ python install.py --check
 ## 目录结构
 
 ```
-dsh-workbench-0.2.7/
+dsh-moyu-workbench-0.3.0/
 ├── install.py                一键安装器
 ├── package.json              DSH 插件声明
 ├── cordis.patch.yml          插件注册补丁

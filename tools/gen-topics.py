@@ -229,12 +229,27 @@ def score(row):
         s += (11 - rank) * 4
         detail["榜单"] = f"第{rank}"
 
-    # 5) 标题长度：太短信息不足，太长不像标题
+    # 5) 标题长度：与提示词的 18–32 字硬规则对齐（2026-12-02 修）
+    #
+    # 原来这里写的是 `8 <= n <= 30` —— 跟提示词里的「主标题长度：18–32 字」
+    # **直接打架**。程序说 8 字就合格，提示词说 18 字才够，
+    # 于是 15 字、17 字那种信息量不足的标题照样拿满分，
+    # Agent 也就没有动力去改（实测 2026-12-02：20 条里 3 条越界）。
+    #
+    # 现在统一到 18–32，并且按偏离程度**递减扣分**，
+    # 不再只有「合格 / 超长」两档 —— 那样 15 字和 31 字拿一样的分，
+    # 分不出「差一点」和「差很多」。
     n = len(title)
-    if 8 <= n <= 30:
+    if 18 <= n <= 32:
         s += 8
-    elif n > 45:
-        s -= 10
+    elif n < 18:
+        # 每少 1 字扣 2 分（15 字 → 18-15=3 → 扣 6 分），最多扣 16
+        s -= min((18 - n) * 2, 16)
+        detail["标题偏短"] = f"{n}字（需18-32）"
+    else:
+        # 超长扣得更狠：公众号信息流会截断，读者看不到后半句
+        s -= min((n - 32) * 3, 24)
+        detail["标题超长"] = f"{n}字（需18-32）"
 
     # 6) 时政硬新闻降权（不屏蔽）
     pol = [k for k in POLITICS_DOWNWEIGHT if k in title]
@@ -334,7 +349,7 @@ PERSONA = {
 
 # ── 标题公式（2026-11-18 重构）──────────────────────────────────────
 #
-# 来源：用户提供的《拆解了1万篇10W+文章，发现爆款的秘密就10条公式》。
+# 10 条标题公式。
 # **10 条全部启用**：这个号是全网热点号（素材来自百度/头条/抖音热榜），
 # 什么赛道有爆点写什么，所以公式不能按赛道裁剪 —— 裁剪等于替用户把路走窄。
 #
@@ -524,7 +539,7 @@ def pick_formulas(title, track, detail, want=5):
 
 
 def gen_titles(title, track, detail):
-    """按 10 条爆款公式生成候选标题。
+    """按 10 条标题公式生成候选标题。
 
     **2026-11-18 重写**。上一版是机械改写原标题（去前缀、提数字、加悬念尾巴），
     产出的是「11，如何看待 月 7 日…」这类拼接残句 —— 那不是创作，是字符串操作。
@@ -563,7 +578,7 @@ def title_lint(text):
     **只提示不阻断** —— 标题是创意活，硬拦会误杀好标题。
     但问题要具体指出来，不能只说「不合格」。
 
-    ⚠️ 规则是**用 10W+ 原文标题校准过的**（2026-11-18）。
+    ⚠️ 规则是**用好标题样本校准过的**（2026-11-18）。
     第一版写了 6 条检查，拿那篇文章里的 10 个示例标题一测，
     误报 4 个、漏抓 3 个 —— 说明规则本身是错的。校准后的取舍：
 
@@ -580,6 +595,16 @@ def title_lint(text):
     problems = []
     if not s:
         return ["标题为空"]
+
+    # ⓪ 字数（2026-12-02 加）—— 放第一条，因为它是**唯一客观到不用判断**的规则。
+    #    提示词里写了「主标题长度 18–32 字」，但程序从来没有校验过，
+    #    实测 2026-12-02 当天 20 条里有 3 条越界（15 字 / 17 字 / 42 字）。
+    #    规则只写在提示词里 = 没有规则，必须在这里也拦一道。
+    _n = len(s)
+    if _n < 18:
+        problems.append("太短（%d 字，需 18–32）——读者看不出能得到什么，补上具体对象或结果" % _n)
+    elif _n > 32:
+        problems.append("太长（%d 字，需 18–32）——信息流会截断，把核心那句挪到前 16 字里" % _n)
 
     # ① 抽象词收尾 —— 这是那篇文章里最硬的规律（四段不同内容反复强调同一件事）
     tail6 = s[-6:]
@@ -959,52 +984,54 @@ def main():
         plat = (r.get("platform") or "")[:6]
         print(f"  {s:>5}  {track:<12} {plat:<8} {(r.get('title') or '')[:42]}")
 
-    topics = [build_topic(r, track, detail, s, sorted(xplat.get((r.get('title') or '').strip(), [])))
-              for s, r, track, detail in picked]
-
     if args.dry:
         print()
-        print("  [dry] 未写库")
+        print("  [dry] 未写库，也未生成加工指令")
         return 0
 
-    io.open(OUT, "w", encoding="utf-8").write(
-        json.dumps({"date": date, "count": len(topics), "topics": topics},
-                   ensure_ascii=False, indent=1))
+    # 2026-11-23 改（合并双轨）：本脚本不再直接 INSERT 半成品选题。
+    # 旧行为是把「只有 angle/hook/payoff/大纲、没有观点/读者三问/事实表」的
+    # 空壳选题写进 topics 表，下游写作端拿不到事实、对齐检查全部跳过。
+    # 现在改成：筛出的素材逐条生成 topic-pipeline 的四步加工指令，
+    # 交给 Agent 走完整流程产出富字段选题 —— 与 `--date` 批量路径一致。
+    # 被复用的函数（TRACKS/score/pick_angle/gen_titles/title_lint）原样保留，
+    # 供 topic-pipeline.py / check-titles.py / migrate-tracks.py / init-settings.py 调用。
+    try:
+        import importlib.util as _ilu
+        _tp_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "topic-pipeline.py")
+        _spec = _ilu.spec_from_file_location("_topic_pipeline", _tp_path)
+        _tp = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_tp)
+        build_analysis_prompt = _tp.build_analysis_prompt
+    except Exception as e:
+        print(f"  ❌ 无法加载 topic-pipeline.py 的 build_analysis_prompt：{e}")
+        return 1
 
-    # 写库
-    conn = sqlite3.connect(DB)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    outdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "_tmp", "topic-prompts")
+    outdir = os.path.abspath(outdir)
+    os.makedirs(outdir, exist_ok=True)
+
     n = 0
-    for t in topics:
-        cur = conn.execute(
-            "SELECT id FROM topics WHERE source_key=? AND status='candidate'",
-            (t["source_key"],))
-        if cur.fetchone():
-            continue
-        # 字段必须和 Job 路径（save-plans）产出一致，否则详情抽屉里
-        # 自动生成的选题只有角度，没有候选标题/摘要/大纲/读者/工作量。
-        conn.execute(
-            """INSERT INTO topics
-               (source_key, title, track, skill, kind, angle, hook, payoff,
-                persona, titles_json, best_title, digests_json, outline_json,
-                word_count, effort, needs_material, status, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (t["source_key"], t["title"], t["track"], "aws-wechat-article-topics",
-             "hot", t["angle"], t["hook"], t["payoff"],
-             t["persona"],
-             json.dumps(t["titles_json"], ensure_ascii=False),
-             t["best_title"],
-             json.dumps(t["digests_json"], ensure_ascii=False),
-             json.dumps(t["outline_json"], ensure_ascii=False),
-             t["word_count"], t["effort"],
-             t["needs_material"], "candidate", now))
+    for s, r, track, detail in picked:
+        title = (r.get("title") or "").strip()
+        material = {
+            "title": title,
+            "platform": r.get("platform") or "",
+            "url": r.get("url") or "",
+            "track": track,
+            "desc": (r.get("desc") or r.get("summary") or ""),
+            "source_key": f"{r.get('platform') or '未知'}@{date}#{r.get('rank')}",
+            "source_type": "hot",
+        }
+        prompt = build_analysis_prompt(material, ["", ""])
+        p = os.path.join(outdir, f"material-{n + 1:02d}.md")
+        io.open(p, "w", encoding="utf-8").write(prompt)
         n += 1
-    conn.commit()
-    conn.close()
 
     print()
-    print(f"  ✅ 写入 {n} 个选题（跳过重复 {len(topics)-n} 个）")
-    print(f"     明细 → {OUT}")
+    print(f"  ✅ 筛出 {n} 条素材，已生成四步加工指令 → {outdir}")
+    print(f"     交给 Agent 逐份执行，产出的 JSON 用 topic-pipeline.py --save --json <文件> 落库")
+    print(f"     （本脚本不再直接写 topics 表；走完整流程保证选题带齐观点/读者三问/事实表）")
 
     # 不足目标数时如实报，不硬凑。
     # 251 条素材里真正适合本赛道的可能只有 4 条，这是真实情况不是 bug。

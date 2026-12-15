@@ -16,12 +16,10 @@
     python tools/check-draft.py <草稿目录>          # 按目录查数据层，得到该草稿的 skill
     python tools/check-draft.py <草稿目录> --skill khazix-writer   # 手动指定（数据层查不到时）
 
-退出码：0 = 通过（或该技能暂无检查器）；1 = 未通过；2 = 用法/环境错误。
+退出码：0 通过，1 违规，2 环境错误，3 不适用，4 未核验，5 待复看。
 """
 
 import argparse
-import base64
-import json
 import os
 import subprocess
 import sys
@@ -45,64 +43,31 @@ def skill_root():
 
 SK = skill_root()
 
-DB = os.path.join(HERE, "workbench-db.py")
 KHAZIX = os.path.join(HERE, "check-khazix.py")
+MOYU = os.path.join(HERE, "check-moyu.py")
 AWS_WRITE = os.path.join(SK, "aws-wechat-article-writing", "scripts", "write.py")
 
 # 写作技能 → 检查器。value 是 (可执行文件, 参数构造器) 或 None（暂无检查器）。
 # 这些风格与 A 类配额硬冲突，命中就跳过配额（风格优先）
 STYLE_OVERRIDES = {
     "MS-006": "卡兹克体（禁小标题、不大量加粗、金句不硬凑）",
-    "MS-008": "人格叙事体（克制、不大量加粗、金句不硬凑）",
+    "MS-008": "墨鱼风格（克制、不大量加粗、金句不硬凑）",
 }
 
 TEXTURE = os.path.join(HERE, "check-texture.py")
 
 
-def style_from_db(d):
-    """从 drafts.config_json 里取 styleCode。"""
-    import json as _json
-    try:
-        out = subprocess.run(
-            [PY, "-X", "utf8", DB, "api"],
-            input=_json.dumps({"op": "list-drafts"}),
-            capture_output=True, text=True, encoding="utf-8")
-        j = _json.loads((out.stdout or "").strip().splitlines()[-1])
-        dpath = os.path.abspath(d).replace("\\", "/").rstrip("/") + "/"
-        for row in j.get("drafts") or []:
-            p = (row.get("path") or "").replace("\\", "/").rstrip("/") + "/"
-            if p and dpath.endswith(p):
-                cfg = _json.loads(row.get("config_json") or "{}")
-                return cfg.get("styleCode") or ""
-    except Exception:
-        pass
-    return ""
-
+from check_context import draft_context, article_form, config, ERROR, NOT_APPLICABLE, UNVERIFIED, REVIEW
 
 ROUTES = {
     "khazix-writer": ("khazix", KHAZIX),
     "aws-wechat-article-writing": ("aws", AWS_WRITE),
     "write-entertainment-wechat-articles": (None, None),
+    # 墨鱼方法论（2026-11-19 加）：自研技能，有独立检查器。
+    # 它查的是「机器能判定的硬规则」——开头禁词、结尾总结、AI 味三特征、
+    # 口癖超量、标点。语义判断（读者会不会走）留给自检，机器不做。
+    "moyu-writer": ("moyu", MOYU),
 }
-
-
-def skill_from_db(draft_dir):
-    """按草稿路径去数据层问 skill。数据层挂了也不阻塞，返回 None。"""
-    try:
-        req = {"op": "list-drafts"}
-        p = base64.b64encode(json.dumps(req, ensure_ascii=False).encode()).decode()
-        r = subprocess.run([PY, "-X", "utf8", DB, "api", "--payload", p],
-                           capture_output=True, text=True, encoding="utf-8")
-        data = json.loads((r.stdout or r.stderr).strip().splitlines()[-1])
-    except Exception as e:
-        print(f"  ⚠️  查数据层失败（{type(e).__name__}），无法确定写作技能")
-        return None
-    d = os.path.basename(os.path.normpath(draft_dir))
-    for row in data.get("drafts", []):
-        pth = (row.get("path") or "").rstrip("/")
-        if pth and os.path.basename(pth) == d:
-            return row.get("skill")
-    return None
 
 
 def main():
@@ -117,16 +82,20 @@ def main():
         print(f"  ❌ 找不到 {md}")
         return 2
 
-    skill = args.skill or skill_from_db(d)
+    row, topic = draft_context(d)
+    form = article_form(row, topic)
+    skill = args.skill or row.get("skill")
+    if form == "格言式":
+        skill = "moyu-writer"
     if not skill:
         print("  ⚠️  没能确定这篇的写作技能，跳过 L1 检查。")
         print("      传 --skill <技能名> 可手动指定。")
-        return 0
+        return UNVERIFIED
 
     if skill not in ROUTES:
         print(f"  ⚠️  写作技能 {skill} 未登记检查器，跳过。")
         print(f"      已登记：{', '.join(ROUTES)}")
-        return 0
+        return NOT_APPLICABLE
 
     # 风格优先：某些文字风格与 A 类配额是硬冲突的，此时跳过配额改用质感检查。
     #
@@ -134,7 +103,7 @@ def main():
     #   aws 要求「每 100 字一个加粗落点、至少 15 处、必须有带出处金句」；
     #   MS-008 人格叙事体明令「不大量加粗、金句 0-1 处」。
     # 两者不可能同时满足，按项目规则「风格优先级最高」，以风格为准。
-    style_code = style_from_db(d)
+    style_code = config(row).get("styleCode")
     if skill == "aws-wechat-article-writing" and style_code in STYLE_OVERRIDES:
         print(f"  ·  风格 {style_code}：{STYLE_OVERRIDES[style_code]}")
         print(f"     该风格与 aws 加粗/金句配额冲突，跳过配额，改跑质感检查")
@@ -142,13 +111,16 @@ def main():
                            capture_output=True, text=True, encoding="utf-8")
         for line in (r.stdout or "").splitlines():
             print("  " + line.strip())
-        return 0 if r.returncode == 0 else 1
+        return REVIEW if r.returncode == 1 else r.returncode
 
     kind, exe = ROUTES[skill]
     if exe is None:
         print(f"  ·  {skill} 暂无独立 L1 检查器（只有全局符号门禁兜底），跳过。")
-        return 0
+        return NOT_APPLICABLE
 
+    if not os.path.isfile(exe):
+        print(f"  缺少检查脚本 {exe}")
+        return ERROR
     print(f"  写作技能 {skill} → 用 {os.path.basename(exe)} 检查")
     if kind == "aws":
         cmd = [PY, "-X", "utf8", exe, "check", md]
@@ -157,16 +129,22 @@ def main():
         # （用户明确要求「可以用小标题，但风格仍按卡兹克」）。
         # 这两个开关只放行结构与加粗；禁用词、标点、口语词密度仍然照查。
         cmd = [PY, "-X", "utf8", exe, md, "--allow-heading", "--allow-bold"]
+    elif kind == "moyu":
+        # 墨鱼方法论允许小标题（HEADING_RULES 判过要不要加），
+        # 但禁用词、标点、AI 味特征、口癖仍然照查。
+        cmd = [PY, "-X", "utf8", exe, md, "--allow-heading", "--allow-bold"]
     else:
         cmd = [PY, "-X", "utf8", exe, md]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     out = (r.stdout or "") + (r.stderr or "")
-    # aws 的 check 会把 OK 写在 stdout；khazix 检查器自带排版，直接转发
+    # aws 的 check 会把 OK 写在 stdout；khazix/moyu 检查器自带排版，直接转发
     for line in out.splitlines():
         if kind == "aws" and ("OK" in line or "❌" in line):
             print("  " + line.strip())
-        elif kind == "khazix":
+        elif kind in ("khazix", "moyu"):
             print(line)
+    if r.returncode in (NOT_APPLICABLE, UNVERIFIED, REVIEW, ERROR):
+        return r.returncode
     if r.returncode != 0:
         print(f"\n  ❌ {skill} 的 L1 硬性规则未通过，停下。")
         return 1

@@ -201,12 +201,14 @@ def main():
     print("  封面专项检查（不能是左图右纯色的拼贴）")
     print("  " + "=" * 66)
     bad = 0
+    checked = 0
     for d in dirs:
         name = os.path.basename(os.path.normpath(d))
         cover = os.path.join(d, "imgs", "cover.png")
         if not os.path.isfile(cover):
             print(f"  -- {name:<32} 无封面，跳过")
             continue
+        checked += 1
         problems = check_cover_image(cover)
         if problems:
             bad += 1
@@ -227,7 +229,7 @@ def main():
 
     print()
     print(f"  {bad} / {len(dirs)} 篇封面有问题")
-    return 1 if bad else 0
+    return 5 if bad else 0 if checked else 3
 
 
 if __name__ == "__main__":

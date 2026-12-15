@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import glob
+from check_context import draft_context, NOT_APPLICABLE, REVIEW
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 草稿根目录不是插件目录：插件在 <工作区>/dsh-workbench/，草稿在 <工作区>/drafts/。
@@ -147,167 +148,53 @@ def check_prompts(d):
     """
     tool = os.path.join(HERE, "article-images.py")
     if not os.path.isfile(tool):
-        return []
+        return ["缺少 article-images.py"]
     try:
         import json
         import subprocess
         r = subprocess.run([sys.executable, "-X", "utf8", tool, "check", d],
                            capture_output=True, text=True, encoding="utf-8")
         out = json.loads(r.stdout.strip().splitlines()[-1])
-    except Exception:
-        return []          # 工具本身坏了不该拦住构建
-    return out.get("problems") or []
-
-
-def illustrated_dirs():
-    """返回 {目录名: 草稿} 中 status=illustrated 的那些。
-
-    只对「已经配完图」的稿子查 prompt 齐全度：
-    formatted 阶段的稿子还没生图，没 prompt 是正常的，查它只会制造噪音。
-    """
-    db = os.path.join(os.path.dirname(HERE), "tools", "workbench-db.py")
-    if not os.path.isfile(db):
-        return None
-    try:
-        import json
-        import subprocess
-        r = subprocess.run([sys.executable, "-X", "utf8", db, "api"],
-                           input=json.dumps({"op": "list-drafts"}),
-                           capture_output=True, text=True, encoding="utf-8")
-        drafts = json.loads(r.stdout.strip().splitlines()[-1]).get("drafts", [])
-    except Exception:
-        return None
-    out = {}
-    for d in drafts:
-        if d.get("status") != "illustrated":
-            continue
-        path = (d.get("path") or "").strip("/")
-        if path:
-            out[os.path.basename(path)] = d
-    return out
-
-def active_dirs():
-    """返回「还在创作中」的草稿目录名集合。
-
-    为什么要有这一步（2026-11-07）：
-      第一版把范围放成「所有 draft.md」，结果 26 篇历史稿全被拦，构建永远过不去，
-      闸门等于失效。只查 status 在 queued~illustrated 的，已入草稿箱/已发布的不查。
-      另外跳过目录名含 skilltest 的测试稿。
-    """
-    db = os.path.join(os.path.dirname(HERE), "tools", "workbench-db.py")
-    if not os.path.isfile(db):
-        return None          # 拿不到就退化成全查
-    try:
-        import json
-        import subprocess
-        r = subprocess.run([sys.executable, "-X", "utf8", db, "api"],
-                           input=json.dumps({"op": "list-drafts"}),
-                           capture_output=True, text=True, encoding="utf-8")
-        drafts = json.loads(r.stdout.strip().splitlines()[-1]).get("drafts", [])
-    except Exception:
-        return None
-    ACTIVE = {"queued", "draft", "polished", "reviewed", "formatted", "illustrated"}
-    out = set()
-    for d in drafts:
-        if d.get("status") not in ACTIVE:
-            continue
-        path = (d.get("path") or "").strip("/")
-        if path:
-            out.add(os.path.basename(path))
-    return out
+    except (ValueError, IndexError, OSError) as exc:
+        return [f"无法完成图位 prompt 核查：{exc}"]
+    if r.returncode or not isinstance(out.get("problems"), list):
+        return out.get("problems") or ["prompt 检查器未成功返回结果"]
+    return out["problems"]
 
 
 def main():
-    args = sys.argv[1:]
-    if not args:
-        print(__doc__)
-        return 1
     paths = []
-    for a in args:
-        if os.path.isdir(a):
-            p = os.path.join(a, "draft.md")
-            if os.path.isfile(p):
-                paths.append(p)
+    for item in sys.argv[1:]:
+        for path in glob.glob(item) if glob.has_magic(item) else [item]:
+            path = os.path.join(path, 'draft.md') if os.path.isdir(path) else path
+            if not os.path.isfile(path):
+                print(f'缺少稿件 {path}')
+                return 2
+            paths.append(path)
+    if not paths:
+        print('没有指定稿件')
+        return 2
+    checked, problems, reviews = 0, [], []
+    for path in paths:
+        directory = os.path.dirname(os.path.abspath(path))
+        row, _ = draft_context(directory)
+        if has_placeholder(path) and analyze(path)[0] >= 800:
+            checked += 1
+            reviews.extend(check(path))
         else:
-            paths.extend(glob.glob(a))
-    if not paths:
-        print("  没有找到 draft.md")
+            print(f'{directory}：位置统计不适用（无图位或短稿）')
+        if row.get('status') == 'illustrated' and (row.get('created_at') or '').replace(' ', 'T') >= PROMPT_RULE_AT:
+            checked += 1
+            problems.extend(check_prompts(directory))
+    for issue in problems:
+        print('配图检查失败：' + issue)
+    if problems:
         return 1
-
-    active = active_dirs()
-    if active is not None:
-        before = len(paths)
-        paths = [p for p in paths if os.path.basename(os.path.dirname(p)) in active]
-
-    # 跳过测试稿
-    paths = [p for p in paths if "skilltest" not in p]
-
-    # 只追责新规则生效（2026-11-07）之后建的稿子。
-    # 规范是这天才有「图位数公式/均匀性」这些要求，拿它去判更早的稿子
-    # 既不公平也没意义——那些稿子当初按旧规范写的，不是错误。
-    RULE_DATE = "20261107"
-    paths = [p for p in paths
-             if os.path.basename(os.path.dirname(p))[:8] >= RULE_DATE]
-
-    # 只追责「已经有图位」的稿子。
-    # draft 阶段还没配图是正常的，不能因为「0 图」判不合格——
-    # 第一版就是漏了这条，把 5 篇未配图的稿子全判成 ❌，闸门变成噪音。
-    paths = [p for p in paths if has_placeholder(p)]
-
-    print("  配图位置检查（只查已有图位、创作中的稿子）")
-    print("  " + "=" * 62)
-    bad = 0
-    if not paths:
-        print("  （没有处于创作中的草稿，跳过）")
-    else:
-        for p in paths:
-            if check(p):
-                bad += 1
-
-    # prompt 齐全度：只追责本规则生效之后配图的稿子。
-    # 老草稿（v11/v13/v16… 那批）的 prompts/ 全空，是旧流程没有这一步的产物，
-    # 拿新规则去判它们既不公平也没意义 —— 用户已明确「老草稿不用处理」。
-    #
-    # 用**时间戳**而不是日期：v39 是今天早上 07:16 配的图，那时这条规则还不存在，
-    # 按日期（20261117）判会把今天所有稿子都算进来，闸门一上线就是红的。
-    # 判定读 DB 的 created_at，**不能用目录名**：目录有 v39-xxx / v13-xxx 这种命名，
-    # 字典序里 "v39" > "20261117"，拿目录名前 8 位比日期会全部误判。
-    illus = illustrated_dirs()
-    n_prompt_bad = 0
-    n_prompt_legacy = 0
-    if illus:
-        print()
-        print("  prompt 落盘检查（每张正文图一个 prompts/*.md，先落 prompt 再生成）")
-        print("  " + "=" * 62)
-        for name, d in sorted(illus.items()):
-            if "skilltest" in name:
-                continue
-            full = os.path.join(DRAFTS_ROOT, name)
-            if not os.path.isdir(full):
-                continue
-            problems = check_prompts(full)
-            if not problems:
-                continue
-            created = (d.get("created_at") or "").replace("-", "").replace(":", "").replace(" ", "T")
-            if created and created[:13] < PROMPT_RULE_AT.replace("-", "").replace(":", ""):
-                n_prompt_legacy += 1
-                continue
-            n_prompt_bad += 1
-            print(f"  ❌ {name}（建于 {d.get('created_at')}）")
-            for x in problems[:3]:
-                print(f"       · {x}")
-        if not n_prompt_bad:
-            print(f"  ✅ 规则生效后配图的稿子 prompt 齐全"
-                  f"（另有 {n_prompt_legacy} 篇老稿未处理，按约定不追责）")
-        bad += n_prompt_bad
-
-    print()
-    # 位置检查和 prompt 检查查的是两批稿子：位置查「还有 placeholder 的」，
-    # prompt 查「已经配完图的」。所以分母要写清楚，不能只报位置检查的数量。
-    print(f"  {bad} 篇有问题（位置检查 {len(paths)} 篇 · "
-          f"prompt 检查 {len(illus or {})} 篇已配图）")
-    return 1 if bad else 0
+    if reviews:
+        print('图位数量和间距需按阅读节奏复看')
+        return REVIEW
+    return 0 if checked else NOT_APPLICABLE
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

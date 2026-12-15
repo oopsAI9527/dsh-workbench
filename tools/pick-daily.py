@@ -29,10 +29,22 @@ import json
 import os
 import sqlite3
 import sys
+import ws_path
+from topic_fields import draft_config
+
+# 技能与 A/B 类只认 workbench-db 里的 WRITING_ROUTES 一份表。
+# 以前这里另写了一张赛道→技能小表，教育/职场/个人成长会被分到默认 A 类，
+# 与建草稿时按赛道算出的技能不一致 —— 自动稿和手动稿因此可能用两套写法规格。
+import importlib.util
+
+_spec = importlib.util.spec_from_file_location(
+    "wdb", os.path.join(os.path.dirname(os.path.abspath(__file__)), "workbench-db.py"))
+wdb = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(wdb)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
-WORKSPACE = os.path.dirname(PLUGIN)
+WORKSPACE = ws_path.resolve_workspace(PLUGIN)
 DB = os.path.join(WORKSPACE, "workbench", "workbench.db")
 
 # 加权总分。权重不是拍的，按「对打开率的影响程度」排：
@@ -51,28 +63,27 @@ WINDOW_MIN = 1          # 时效窗口硬门槛
 
 # ── 赛道 → 写作技能 / 风格 ────────────────────────────────────────
 #
-# 用户定的规则（2026-11-18）：
-#   AI 与科技   → khazix-writer
-#   娱乐        → write-entertainment-wechat-articles
-#   其余所有    → aws-wechat-article-writing
-#   风格统一     → MS-008（人格叙事体）
+# 用户定的规则（2026-11-23 改）：
+#   技能统一 → moyu-writer（墨鱼方法论），不再按赛道分流
+#   风格统一 → MS-008（墨鱼风格）
 #
-# 为什么风格都统一成 MS-008：用户明确要求三个技能都用「人格叙事体」。
-# 技能定的是「怎么写这类题材」（结构/素材处理），风格定的是「用什么语气」，
-# 两者不冲突，所以可以交叉组合。
+# 为什么统一：技能管「怎么写这类题材」，风格管「用什么语气」；
+# 现在技能只有墨鱼一个底座，风格统一用墨鱼风格，成套。
 STYLE_CODE = "MS-008"
-STYLE_NAME = "人格叙事体"
+STYLE_NAME = "墨鱼风格"
 
-SKILL_BY_TRACK = {
-    "AI 与科技": ("khazix-writer", "卡兹克长文"),
-    "娱乐": ("write-entertainment-wechat-articles", "娱乐成稿"),
+SKILL_NAME = {
+    "moyu-writer": "墨鱼方法论",
+    "khazix-writer": "长文写作",
+    "write-entertainment-wechat-articles": "娱乐成稿",
+    "aws-wechat-article-writing": "公众号写稿",
 }
-SKILL_DEFAULT = ("aws-wechat-article-writing", "公众号写稿")
 
 
 def skill_for(track):
-    """按赛道给写作技能。返回 (skill_name, 中文名)。"""
-    return SKILL_BY_TRACK.get(track, SKILL_DEFAULT)
+    """按赛道给写作技能。返回 (skill_name, 中文名, A/B 类)。"""
+    skill, klass = wdb.route_writing(track)
+    return skill, SKILL_NAME.get(skill, skill), klass
 #
 # 只挑「今天生成的」选题，不用滚动 24 小时。
 #
@@ -82,7 +93,7 @@ def skill_for(track):
 # 但没写过的会被当成今天的，导致「今天的新素材反而排不上」。
 #
 # 按自然日切，语义更清楚：今天 7:15 生成选题，就写今天生成的。
-FRESH_SQL = "date(created_at) = date('now','localtime')"
+FRESH_SQL = "date({col}) = date('now','localtime')"
 
 
 def load_settings(conn):
@@ -135,16 +146,22 @@ def already_written(conn, source_key):
 def account_ready(st, i):
     """这个账号槽位能不能参与自动创作。
 
-    三道判断，缺一不可：
-      ① AppId 和 AppSecret 都填了 —— **没填凭据的号根本发不出去**，
+    四道判断，缺一不可：
+      ① **没被禁用** —— 禁用是用户明确说「这个号先别跑了」（2026-12-01 加）。
+         放在第一条：禁用比「凭据没填」更明确，说「已禁用」比说「没填 AppId」准确。
+         禁用只停业务（自动创作、发布选号、首页待办），**不删任何历史数据**。
+      ② AppId 和 AppSecret 都填了 —— **没填凭据的号根本发不出去**，
          写出来的稿子只能躺在库里，纯属浪费生图额度和时间。
          用户明确要求过这条（2026-11-18）。
-      ② AutoWrite 开关打开 —— 填了凭据不代表要自动写，可能只是手动发布用。
-      ③ Tracks 不为空 —— 不订赛道就不知道该写什么。
+      ③ AutoWrite 开关打开 —— 填了凭据不代表要自动写，可能只是手动发布用。
+      ④ Tracks 不为空 —— 不订赛道就不知道该写什么。
 
     返回 (能不能用, 原因)。原因用于界面/日志说明「为什么这个号没参与」，
     不然用户会觉得「我明明开了怎么没反应」。
     """
+    if str(st.get("wechat%dDisabled" % i) or "").strip() in ("1", "true", "True", "on"):
+        return False, "已禁用"
+
     app_id = (st.get("wechat%dAppId" % i) or "").strip()
     app_secret = (st.get("wechat%dAppSecret" % i) or "").strip()
     if not app_id or not app_secret:
@@ -186,9 +203,13 @@ def pick(conn, slot=None, mark=False):
             # 不加时间条件时，选出来的永远是「历史最高分」那篇，
             # 于是每天写的都是同一篇老稿，今天新生成的一个都用不上。
             # 「每日自动创作」的语义是**写今天的热点**，不是写历史库存。
+            # 回收孤儿：上一轮标成 writing 却没有对应草稿的选题。
+            # 标记发生在建稿之前，中途失败就会永久卡在 writing，
+            # 既不再是 candidate 也不会有稿 —— 实测 2026-11-21 的 #231 就是这么丢的。
             rows = conn.execute(
-                "SELECT * FROM topics WHERE status='candidate' AND track=? "
-                "AND " + FRESH_SQL,
+                "SELECT * FROM topics t WHERE (t.status='candidate' OR (t.status='writing' "
+                "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.topic_id=t.id))) AND t.track=? "
+                "AND " + FRESH_SQL.format(col="t.created_at"),
                 (track,)).fetchall()
             cands = []
             for r in rows:
@@ -207,14 +228,15 @@ def pick(conn, slot=None, mark=False):
                 continue
             cands.sort(key=lambda x: (-x["_score"], -(x.get("id") or 0)))
             best = cands[0]
-            sk, sk_zh = skill_for(track)
+            sk, sk_zh, sk_class = skill_for(track)
             results.append({
                 "slot": i, "track": track, "topic": best,
                 # 技能和风格由**赛道**决定，不由选题自己带。
                 # 选题表里的 skill 字段是「生成选题用的技能」，不是写作技能，
                 # 直接拿来用会变成 topic-pipeline（实测踩过）。
-                "skill": sk, "skillName": sk_zh,
+                "skill": sk, "skillName": sk_zh, "skillClass": sk_class,
                 "styleCode": STYLE_CODE, "styleName": STYLE_NAME,
+                "config": draft_config(conn, best, {"styleCode": STYLE_CODE, "styleName": STYLE_NAME}),
                 "reason": "加权分 %.2f（情绪%d 差异%d 受众%d 时效%d），该赛道 %d 个候选里最高"
                           % (best["_score"], best.get("score_emotion") or 0,
                              best.get("score_difference") or 0,
@@ -270,8 +292,8 @@ def main():
             t = r["topic"]
             print("\n  账号%d · %s" % (r["slot"], r["track"]))
             print("    #%s  %s" % (t["id"], t.get("title") or ""))
-            print("    技能=%s（%s）  风格=%s（%s）" % (
-                r["skill"], r["skillName"], r["styleCode"], r["styleName"]))
+            print("    技能=%s（%s，%s 类）  风格=%s（%s）" % (
+                r["skill"], r["skillName"], r["skillClass"], r["styleCode"], r["styleName"]))
             print("    分=%s  " % t["_score"] + r["reason"])
         else:
             print("\n  账号%d · %s" % (r["slot"], r["track"]))

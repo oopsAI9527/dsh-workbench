@@ -20,6 +20,10 @@
 """
 
 import io
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
+from ws_path import resolve_workspace
 import os
 import re
 import subprocess
@@ -27,14 +31,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
-
-# 工作区根。不能写死 PLUGIN/..：那只在开发环境成立，装到
-# <profile>/node_modules/dsh-workbench 时会算成 node_modules，
-# publish 的 cwd 与相对路径一起漂到包外面。
-sys.path.insert(0, HERE)
-import ws_path
-
-ROOT = ws_path.resolve_workspace(PLUGIN)
+ROOT = resolve_workspace(PLUGIN)
 
 
 def skill_root():
@@ -79,7 +76,77 @@ def fix_quotes(text):
     return "".join(out), n
 
 
+def current_wechat_account():
+    """取当前发布账号的展示名，取不到返回空串。
+
+    2026-12-01 修：这里原来**硬编码 '测试号'**，于是无论发到哪个号，
+    publishes.account 都记成「测试号」。用户把槽 1 命名为「墨鱼图解」，
+    首页待办按当前账号名反查 publishes 就对不上，界面上像是账号被改成了测试号
+    （其实数据没错，是这条记录写错了名字）。
+    更麻烦的是它污染历史：每上传一次草稿箱就多一条假的「测试号」记录。
+
+    取值顺序与 publish.py 的 _current_account_name 保持一致：
+      ① 设置里的 wechatPublishSlot
+      ② .aws-article/config.yaml 的 wechat_publish_slot（**publish.py 真正读的那份**）
+      ③ 只有一个账号时用槽 1
+      ④ 都没有就不猜，返回空串（调用方据此跳过 account 字段，而不是瞎填）
+    """
+    import base64
+    import json
+    try:
+        r = subprocess.run(
+            [PY, '-X', 'utf8', DB, 'api', '--payload',
+             base64.b64encode(json.dumps({"op": "get-settings"}).encode()).decode()],
+            capture_output=True, text=True, encoding='utf-8', check=True)
+        items = (json.loads(r.stdout or '{}') or {}).get('settings') or []
+    except Exception:
+        return ""
+    # get-settings 返回的是**数组** [{"key":..., "value":...}]，不是字典。
+    # 直接 dict.get('wechat1Name') 会拿到 None —— 这里先摊平成字典。
+    vals = {}
+    for it in items:
+        if isinstance(it, dict) and it.get('key'):
+            vals[it['key']] = it.get('value')
+    try:
+        n = int(str(vals.get('wechatAccounts') or '0').strip() or 0)
+    except ValueError:
+        n = 0
+    slot_i = 0
+    slot = str(vals.get('wechatPublishSlot') or '').strip()
+    if slot:
+        try:
+            slot_i = int(slot)
+        except ValueError:
+            slot_i = 0
+    # 设置里没指定槽位时，读 publish.py 真正用的 config.yaml。
+    # 不读这份就会「2 个账号 + 设置为空 → 返回空名字」，
+    # 而实际发布是照 config.yaml 的 wechat_publish_slot 发到槽 1 的，两边对不上。
+    if not slot_i:
+        try:
+            import yaml
+            cfg_path = os.path.join(ROOT, '.aws-article', 'config.yaml')
+            if os.path.exists(cfg_path):
+                cfg = yaml.safe_load(io.open(cfg_path, encoding='utf-8')) or {}
+                v = cfg.get('wechat_publish_slot')
+                if v is not None and str(v).strip() != '':
+                    slot_i = int(v)
+                elif str(cfg.get('wechat_accounts') or '').strip() == '1':
+                    slot_i = 1
+        except Exception:
+            slot_i = 0
+    if not slot_i and n == 1:
+        slot_i = 1
+    if slot_i and 1 <= slot_i <= max(n, slot_i):
+        return str(vals.get('wechat%dName' % slot_i) or '').strip()
+    return ""
+
+
 def main():
+    with ExitStack() as cleanup:
+        return finalize(cleanup)
+
+
+def finalize(cleanup):
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args:
         print(__doc__)
@@ -102,25 +169,31 @@ def main():
         tail = [l for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()]
         for line in tail[-2:]:
             print("  " + line.strip())
-        if r.returncode != 0:
+        if r.returncode not in (0, 3, 5):
             print("\n  ❌ 写作技能的 L1 硬性规则未通过，停下（定稿前必须过）。")
             print("     · 确认要跳过：加 --skip-skill-check")
             return 1
-        print("  0) 写作技能 L1 检查通过")
+        print({0: "技能硬项通过", 3: "技能检查不适用", 5: "技能检查有复看项"}[r.returncode])
 
-    # 1. 引号
-    t = rd(draft_md)
-    nq = t.count('"')
-    if nq:
-        t, _ = fix_quotes(t)
-        wr(draft_md, t)
-    print(f"  1) 直引号 {nq} 个 → 中文双引号")
+    # 暂存文件与稿件同目录，排版器仍能找到 imgs、closing.md 和稿件配置。
+    def staging(suffix):
+        with tempfile.NamedTemporaryFile(dir=d, suffix=suffix, delete=False) as tmp:
+            path = Path(tmp.name)
+        cleanup.callback(path.unlink, missing_ok=True)
+        return path
 
-    # 2. strip-citations
-    r = subprocess.run([PY, "-X", "utf8", STRIP, "strip-citations", draft_md,
-                        "-o", os.path.join(d, "draft-stripped.md")],
-                       capture_output=True, text=True, encoding="utf-8")
-    stripped = rd(os.path.join(d, "draft-stripped.md"))
+    source = rd(draft_md)
+    fixed, nq = fix_quotes(source)
+    source_tmp = staging('.md')
+    wr(source_tmp, fixed)
+    stripped_tmp = staging('.md')
+    article_tmp = staging('.md')
+    html_tmp = staging('.html')
+    r = subprocess.run([PY, '-X', 'utf8', STRIP, 'strip-citations', source_tmp,
+                        '-o', stripped_tmp], capture_output=True, text=True, encoding='utf-8')
+    if r.returncode or not (stripped := rd(stripped_tmp)).strip():
+        print('剥离引用失败或输出为空：', r.stderr or r.stdout)
+        return 1
 
     # 3. 占位符 → 实际图片路径（**这一步以前是手动的，也是最容易漏的**）
     marks = list(re.finditer(r"!\[([^\]]+)\]\(placeholder\)", stripped))
@@ -142,7 +215,7 @@ def main():
 
     if len(photos) != len(body):
         # 预览模式：保留占位符，不插图
-        wr(os.path.join(d, "article.md"), stripped)
+        wr(article_tmp, stripped)
         print(f"  2) 剥离引用标注 → 3) 跳过插图（--allow-placeholder："
               f"图位 {len(body)} / 已有图 {len(photos)}，产物里仍是裂图预览）")
     else:
@@ -157,16 +230,18 @@ def main():
             last = m.end()
         out.append(stripped[last:])
         article = re.sub(r"\n{3,}", "\n\n", "".join(out))
-        wr(os.path.join(d, "article.md"), article)
+        wr(article_tmp, article)
         n_inserted = i
         print(f"  2) 剥离引用标注 → 3) 插入 {i} 张正文图（封面不进正文）")
 
     # 4. 排版
-    r = subprocess.run([PY, "-X", "utf8", FMT, os.path.join(d, "article.md"),
+    r = subprocess.run([PY, "-X", "utf8", FMT, article_tmp,
                         "--theme", "资讯", "--scheme", "藏青",
-                        "-o", os.path.join(d, "article.html")],
+                        "-o", html_tmp],
                        capture_output=True, text=True, encoding="utf-8")
-    html = rd(os.path.join(d, "article.html")) if r.returncode == 0 else ""
+    if r.returncode or not (html := rd(html_tmp)).strip():
+        print("排版失败或 HTML 为空：", r.stderr or r.stdout)
+        return 1
     imgs = re.findall(r'<img[^>]*src="([^"]+)"', html)
     bad = [s for s in imgs if "placeholder" in s]
     print(f"  4) 排版 → <img> {len(imgs)} 个"
@@ -186,11 +261,11 @@ def main():
         fixed, nneg = re.subn(r"margin:\s*0\s+-\d+px", "margin:0 0", html)
         if nneg:
             html = fixed
-            wr(os.path.join(d, "article.html"), html)
+            wr(html_tmp, html)
             print(f"  4b) 清掉 {nneg} 处负边距（微信会判为溢出）")
 
     # 5. 符号校验
-    r = subprocess.run([PY, "-X", "utf8", SYMCHK, d], capture_output=True,
+    r = subprocess.run([PY, "-X", "utf8", SYMCHK, d, "--files", source_tmp, stripped_tmp, article_tmp, html_tmp], capture_output=True,
                        text=True, encoding="utf-8")
     print(f"  5) 符号校验 → {'通过 ✅' if r.returncode == 0 else '不通过 ❌'}")
     if r.returncode != 0:
@@ -198,6 +273,18 @@ def main():
             if "❌" in line:
                 print("       " + line.strip())
         return 1
+
+    if do_publish and 'placeholder' in html:
+        print('产物仍有占位符，停止发布')
+        return 1
+    if rd(draft_md) != source:
+        print('定稿期间源稿已变化，请重新定稿')
+        return 1
+    if nq:
+        source_tmp.replace(draft_md)
+    for tmp, name in ((stripped_tmp, 'draft-stripped.md'), (article_tmp, 'article.md'),
+                      (html_tmp, 'article.html')):
+        tmp.replace(os.path.join(d, name))
 
     # 6. 发布
     if do_publish:
@@ -219,35 +306,43 @@ def main():
                            capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
         wr(os.path.join(d, "publish.log"), (r.stdout or "") + (r.stderr or ""))
         m = re.search(r"草稿创建成功: media_id=(\S+)", r.stdout or "")
-        print(f"  6) 发布 → {'media_id ' + m.group(1)[:26] + '…' if m else '失败 ❌'}")
-        if not m:
+        print(f"  6) 发布 → {'media_id ' + m.group(1)[:26] + '…' if m and not r.returncode else '失败 ❌'}")
+        if r.returncode or not m:
             return 1
         # 记一条 publishes（method=draft 表示只进草稿箱）并回写状态
         import base64
         import json
-        did = os.path.basename(d).split("-")[0]
         try:
             drafts = json.loads(subprocess.run(
                 [PY, "-X", "utf8", DB, "api", "--payload",
                  base64.b64encode(json.dumps({"op": "list-drafts"}).encode()).decode()],
-                capture_output=True, text=True, encoding="utf-8").stdout)["drafts"]
-            target = [x for x in drafts if x.get("path", "").rstrip("/").endswith(
-                os.path.basename(d))] or []
-            if target:
-                tid = target[0]["id"]
-                subprocess.run([PY, "-X", "utf8", DB, "add-publish", "--draft-id", str(tid),
-                                "--account", "测试号", "--method", "draft", "--status", "uploaded",
-                                f"--media-id={m.group(1)}",
-                                "--note", "finalize.py 自动记录：封面+正文图已上传，进草稿箱未群发"],
-                               capture_output=True, text=True, encoding="utf-8")
-                subprocess.run([PY, "-X", "utf8", DB, "api", "--payload",
-                                base64.b64encode(json.dumps(
-                                    {"op": "set-draft", "id": tid, "status": "draftbox",
-                                     "imagesCount": len(photos)}).encode()).decode()],
-                               capture_output=True, text=True, encoding="utf-8")
-                print(f"     已记录 publishes 并回写 draft #{tid} → draftbox")
+                capture_output=True, text=True, encoding="utf-8", check=True).stdout)["drafts"]
+            target = next((row for row in drafts if row.get('path') and
+                           (Path(ROOT) / row['path']).resolve() == Path(d).resolve()), None)
+            if not target:
+                raise ValueError('未找到对应的草稿记录')
+            tid = target['id']
+            # 账号名从设置里读，不再硬编码「测试号」。
+            # 取不到就不传 --account（add-publish 允许空），宁可不记也不记错。
+            acct = current_wechat_account()
+            pub_args = [PY, '-X', 'utf8', DB, 'add-publish', '--draft-id', str(tid),
+                        '--method', 'draft', '--status', 'uploaded',
+                        f'--media-id={m.group(1)}', '--note', 'finalize.py 自动记录草稿箱上传']
+            if acct:
+                pub_args[-1:-1] = ['--account', acct]
+            subprocess.run(pub_args,
+                           capture_output=True, text=True, encoding='utf-8', check=True)
+            payload = {'op': 'set-draft', 'id': tid, 'status': 'draftbox', 'imagesCount': len(photos)}
+            updated = subprocess.run([PY, '-X', 'utf8', DB, 'api', '--payload',
+                                      base64.b64encode(json.dumps(payload).encode()).decode()],
+                                     capture_output=True, text=True, encoding='utf-8', check=True)
+            response = json.loads(updated.stdout)
+            if not response.get('ok') or (response.get('draft') or {}).get('status') != 'draftbox':
+                raise ValueError(response.get('error') or '草稿状态未更新')
+            print(f'     已记录 publishes 并回写 draft #{tid} → draftbox')
         except Exception as e:
-            print(f"     ⚠️ 回写失败（不影响已发布的草稿）: {e}")
+            print(f"     微信已创建草稿，数据库回写失败：{e}。请用 publish.log 对账，避免重复上传。")
+            return 1
 
     print("\n  完成。")
     return 0

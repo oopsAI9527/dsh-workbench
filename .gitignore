@@ -40,6 +40,7 @@ lib/gzh-rank-summary.json
 lib/gzh-rank/
 lib/img-catalog.json
 lib/sports.snapshot.json
+lib/rss.snapshot.json
 lib/vd744-analysis.json
 lib/vd744-index.json
 lib/vd744-topics.md
@@ -62,3 +63,7 @@ lib/topics.generated.json
 
 # 运行期快照：含本地选题与抓取素材，装完跑 build.py 重新生成，不入库
 lib/db.snapshot.json
+
+# 个人运行期数据：配图风格流水 + 自建文字风格稿
+style-log.md
+styles/

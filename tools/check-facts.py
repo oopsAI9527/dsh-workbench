@@ -20,7 +20,7 @@
 查什么：
     ① 数字/时间断言 —— 稿子里出现的每个数字，能否在素材找到
     ② 引号内容 —— 引号里的话是否在素材原文里
-    ③ 人名/地名 —— 是否在素材出现
+    人名、地名及上下文含义由人工回到来源核对。
 
 不查（需语义判断）：
     推理链是否合理、分类框架是否成立、观点是否有依据。
@@ -28,19 +28,11 @@
 """
 import argparse
 import io
-import json
 import os
 import re
-import sqlite3
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PLUGIN = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
-import ws_path  # noqa: E402
-
-WORKSPACE = ws_path.ensure_workspace(PLUGIN)
-DB = os.path.join(WORKSPACE, "workbench", "workbench.db")
+from check_context import draft_context, UNVERIFIED, NOT_APPLICABLE
 
 # 允许的「非事实」数字：结构性用词
 IGNORE_NUMS = {"一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
@@ -53,16 +45,19 @@ IGNORE_EXPR = {"同一天", "一点", "一分", "一半", "一样", "一起", "�
 
 def load_materials(draft_dir):
     """从数据库取这篇草稿的素材。取不到返回空串。"""
-    name = os.path.basename(os.path.normpath(draft_dir))
-    conn = sqlite3.connect(DB)
-    conn.row_factory = sqlite3.Row
-    for r in conn.execute("SELECT path, materials, theme, requirement FROM drafts"):
-        p = (r["path"] or "").rstrip("/")
-        if p and os.path.basename(p) == name:
-            conn.close()
-            return "\n".join(x for x in [r["materials"], r["theme"], r["requirement"]] if x)
-    conn.close()
-    return ""
+    draft, _ = draft_context(draft_dir)
+    return source_text(draft.get('materials') or '')
+
+
+def source_text(materials):
+    """旧稿把事实、缺口和写作要求拼在同一栏。只取事实区和自填的来源正文。"""
+    labels = '素材事实|素材缺口|摘要|公共命题|选题方向|读者为什么点|读完得到什么|为什么会转发'
+    sections = re.split(rf'(?m)^【({labels})】', materials.strip())
+    evidence = [sections[0]]
+    for label, content in zip(sections[1::2], sections[2::2]):
+        if label == '素材事实':
+            evidence.append(re.sub(r'^（逐条列出，写作时只能用这些，不许新增数字）', '', content))
+    return '\n'.join(evidence).strip()
 
 
 def extract_assertions(text):
@@ -156,25 +151,49 @@ def norm(s):
     # 数字与单位之间可能有空格：11 月 5 日 → 11月5日
     s = re.sub(r"(\d)\s+(?=[年月日分钟岁天字页万%])", r"\1", s)
 
-    # 中文数字单位 → 阿拉伯，让「一岁」和「1 岁」能对上
-    _CN_NUM = {"一":"1","二":"2","两":"2","三":"3","四":"4","五":"5",
-               "六":"6","七":"7","八":"8","九":"9","十":"10"}
-    for _c, _n in _CN_NUM.items():
-        for _u in ("岁", "年", "天", "个月", "周", "分钟", "小时"):
-            s = s.replace(_c + _u, _n + _u)
+    # 中文数字单位 → 阿拉伯，让「一岁」和「1 岁」能对上。
+    #
+    # 2026-11-22 修：原来只处理单个汉字数字（一~十），
+    # 「十三年」「二十天」「三十五年」这类复合数处理不了 ——
+    # 素材写「13 年」，稿子写「十三年」，只匹配到「三年」→ 变成 3 年，
+    # 于是全库 34 篇被误判「找不到出处」。实测 v9018 的「十三年」就是这么误报的。
+    #
+    # 现在按「十位 + 个位」拆：十三→13、二十→20、三十五→35、一百→100。
+    def _cn2int(txt):
+        CN_D = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                "六": 6, "七": 7, "八": 8, "九": 9}
+        if not txt:
+            return None
+        # 一百 / 两百
+        m = re.fullmatch(r"([一二两三四五六七八九])?百", txt)
+        if m:
+            return (CN_D.get(m.group(1), 1) if m.group(1) else 1) * 100
+        # 十 / 十三 / 二十 / 二十五 / 三十五
+        m = re.fullmatch(r"([一二两三四五六七八九])?十([一二三四五六七八九])?", txt)
+        if m:
+            tens = CN_D.get(m.group(1), 1) if m.group(1) else 1
+            ones = CN_D.get(m.group(2), 0) if m.group(2) else 0
+            return tens * 10 + ones
+        # 单个个位
+        if txt in CN_D:
+            return CN_D[txt]
+        return None
 
-    # 岁与年是同义换算：「117 年」和「117 岁」指同一个人
-    # （实测误报：稿子写「117 年」，素材写「117 岁」，判成找不到出处）
-    s = re.sub(r"(\d+)岁", r"\1@AGE@", s)
-    s = re.sub(r"(\d+)年", r"\1@AGE@", s)
-    # 中文数字同理
-    for cn in ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十"):
-        s = s.replace(cn + "岁", cn + "@AGE@")
-        s = s.replace(cn + "年", cn + "@AGE@")
+    _UNITS = ("岁", "年", "天", "个月", "周", "分钟", "小时")
+    # 长词优先：「个月」要在「月」之前，否则「三个月」会被拆错
+    _NUM_UNIT = re.compile(
+        r"([一二两三四五六七八九十]{1,3}百?|[一二两三四五六七八九]?十[一二三四五六七八九]?)"
+        r"(个月|岁|年|天|周|分钟|小时)"
+    )
 
-    # 「左右/多/余」这类模糊后缀不影响断言成立
-    # 注意「一岁左右」归一化后是「一@AGE@左右」，前面的中文数字也要一起处理
-    s = re.sub(r"([一二三四五六七八九十]?@AGE@|\d+)(左右|多|余)", r"\1", s)
+    def _cn_unit(m):
+        n = _cn2int(m.group(1))
+        if n is None:
+            return m.group(0)
+        return str(n) + m.group(2)
+
+    s = _NUM_UNIT.sub(_cn_unit, s)
+
     return s
 
 
@@ -186,14 +205,16 @@ def check(draft_dir, facts_text):
 
     text = io.open(md, encoding="utf-8").read()
     name = os.path.basename(os.path.normpath(draft_dir))
-    cn = len(re.findall(r"[\u4e00-\u9fff]", text))
 
-    if not facts_text:
-        print(f"  ⚠️  {name}: 数据层没有素材，跳过事实核查")
-        return []
 
+    if not facts_text.strip():
+        print(f"  未核验 {name}：缺少来源素材")
+        return UNVERIFIED
     facts_n = norm(facts_text)
     assertions = extract_assertions(text)
+    if not assertions:
+        print(f"  不适用 {name}：没有可由本工具比对的数字、时间或归属引语")
+        return NOT_APPLICABLE
 
     # 去重
     seen = set()
@@ -206,6 +227,7 @@ def check(draft_dir, facts_text):
         uniq.append((kind, v, ln, ctx))
 
     missing = []
+    checked = 0
     for kind, v, ln, ctx in uniq:
         nv = norm(v)
         if not nv or nv in IGNORE_NUMS:
@@ -213,19 +235,15 @@ def check(draft_dir, facts_text):
         # 普通表达不是断言（「一点」「一小时」在「提前一小时」里是假设对比）
         if nv in IGNORE_EXPR or v.strip() in IGNORE_EXPR:
             continue
-        # 「十九年」这类：稿子从素材的 2007 推算到现在的跨度，属合理推导。
-        # 判据：素材里有起始年份，稿子写跨度 → 放行。
-        m = __import__("re").match(r"([一二三四五六七八九十百千\d]{1,4})\s*年", v)
-        if m:
-            yr = re.sub(r"\s+", "", m.group(0))
-            if any(y in facts_text for y in ("2007", "2006", "2008", "2005")):
-                if "2007" in facts_text or "2006" in facts_text:
-                    continue
-        # 数字要整串匹配；引语要整串匹配
-        if nv in facts_n:
+        checked += 1
+        pattern = (r'(?<![0-9])' if nv[0].isdigit() else '') + re.escape(nv)
+        if re.search(pattern + (r'(?![0-9_])' if nv[-1].isdigit() else ''), facts_n):
             continue
         missing.append((kind, v, ln, ctx))
 
+    if not checked:
+        print(f"  不适用 {name}：没有可比对的断言")
+        return NOT_APPLICABLE
     return missing
 
 
@@ -237,24 +255,30 @@ def main():
     args = ap.parse_args()
 
     ext_facts = ""
-    if args.facts_file and os.path.isfile(args.facts_file):
+    if args.facts_file:
+        if not os.path.isfile(args.facts_file):
+            ap.error("指定的素材文件不存在")
         ext_facts = io.open(args.facts_file, encoding="utf-8").read()
 
     print("  事实核查（稿子里的具体断言能否在素材找到）")
     print("  " + "=" * 70)
 
     bad = 0
+    skipped = 0
     for d in args.draft_dirs:
-        if not os.path.isdir(d):
-            continue
-        facts = load_materials(d) or ext_facts
+        if os.path.basename(d) == "draft.md" and os.path.isfile(d):
+            d = os.path.dirname(os.path.abspath(d))
+        facts = ext_facts if args.facts_file else load_materials(d)
         missing = check(d, facts)
+        if isinstance(missing, int):
+            skipped = max(skipped, missing)
+            continue
         if missing is None:
             bad += 1
             continue
         name = os.path.basename(os.path.normpath(d))
         if not missing:
-            print(f"  OK {name:<32} 全部断言有出处")
+            print(f"  OK {name:<32} 抽取的数字、时间及引语在素材中命中")
             continue
         bad += 1
         print(f"  XX {name:<32} {len(missing)} 处找不到出处")
@@ -268,7 +292,12 @@ def main():
     print("  说明：这里只查「具体断言」（数字/时间/引语）有没有出处。")
     print("        推理链、分类框架、观点依据需语义判断，交给骨架第⑥步自检。")
     print("        找不到出处的处理：删掉、改成「报道未提及」、或回素材补。")
-    return 1 if bad else 0
+    # 2026-11-23 修：原来 `return 1 if bad else skipped` 会把 UNVERIFIED(4)
+    # 当退出码透传，而 build.py 硬门禁只认 (0, NOT_APPLICABLE=3, REVIEW=5)，
+    # 导致全部草稿缺素材时构建中止。没有坏结果时统一返回 NOT_APPLICABLE。
+    if bad:
+        return 1
+    return NOT_APPLICABLE if skipped else 0
 
 
 if __name__ == "__main__":

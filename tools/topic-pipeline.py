@@ -34,7 +34,8 @@ import argparse
 import io
 import json
 import os
-import sqlite3
+import re
+import runpy
 import sys
 from datetime import datetime
 
@@ -42,6 +43,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import ws_path  # noqa: E402
+from topic_fields import DIRECTIONS_TO_STRUCTURE, STRUCTURES, insert_plan
 
 WORKSPACE = ws_path.ensure_workspace(PLUGIN)
 DB = os.path.join(WORKSPACE, "workbench", "workbench.db")
@@ -71,6 +73,21 @@ def _load_gt():
 
 TRACKS, _gt_title_lint = _load_gt()
 
+# 15 个合法赛道（2026-12-02 加）。
+#
+# 为什么要有这份清单：落库前要**硬校验**赛道名 —— 不在清单里的一律拒绝。
+# 之前只靠提示词约束，实际跑出来 20 条里 18 条都判成「文化与生活」，
+# 而真实内容是比亚迪销量、国少足球、党委换届、高温天气……
+# 提示词管不住的事，就得在校验这一步拦住。
+#
+# 来源是 gen-topics.py 的 TRACKS（唯一词表），这里取它的键；
+# 取不到时用写死的兜底，保证校验不会因为加载失败而放行任何东西。
+VALID_TRACKS = tuple(TRACKS.keys()) or (
+    "社会民生", "国际与时事", "AI 与科技", "财经与商业", "文化与生活",
+    "娱乐", "体育", "健康", "教育", "亲子家庭",
+    "职场", "情绪心理", "两性关系", "女性成长", "人生感悟",
+)
+
 
 def title_lint(text):
     """标题体检。gen-topics 里那份是唯一实现，这里只做兜底转发。"""
@@ -85,92 +102,156 @@ def title_lint(text):
 # ── 方向池：同一素材必须从**不同**方向切 ─────────────────────────────
 # 这是差异化的落地方式。每个方向代表一种完全不同的解读视角，
 # 不是「换个说法」，而是「看这件事的另一种方式」。
-# 方向 → 推荐结构（教程 03 的六种结构）
+# 方向 → 推荐结构（六种结构）
 # 选题阶段就定结构，不是写到一半才想。出骨架时可以改。
-DIRECTION_STRUCTURE = {
-    "共情": "story",      # 故事→观点：读者代入需要具体场景
-    "拆解": "problem",    # 问题→拆解答案：拆解本质是回答问题
-    "反差": "counter",    # 现象→反直觉判断：反差就是反直觉
-    "代价": "story",      # 故事→观点：代价靠人物承担来体现
-    "时间": "timeline",   # 时间线→落点
-    "旁观": "contrast",   # 对比→分栏：旁观靠拉开距离对比
+DIRECTION_STRUCTURE = DIRECTIONS_TO_STRUCTURE
+
+# 文章类型（2026-11-20 加）
+#
+# 和「方向」的区别：
+#   方向 = 从哪个视角看（共情/拆解/反差/代价/实用）
+#   类型 = 用什么方式讲（辟谣/判断/实测/故事/清单/共鸣）
+#
+# 为什么必须分开：同一个方向可以写成不同类型。
+# 比如「反差」方向，既能写成辟谣式（你以为A其实B），
+# 也能写成实测式（我试了，结果和宣传不一样）——写法完全不同。
+#
+# 下列类型覆盖不同的读者动机，
+# 每一类都对应一种明确的读者动机。
+ARTICLE_FORMS = {
+    "辟谣式": {
+        "desc": "先立一个流传很广的误解，再推翻它",
+        "when": "存在一个明确、流传很广的误解，而且你能说清它错在哪",
+        "reader": "「我一直以为是那样，居然不是？」",
+        "skeleton": "你以为的A → 其实是B → 为什么A不成立 → 正确的做法",
+        "words": "800-1500",
+        "example": "毁牙第一名！不是可乐不是糖，很多人天天都在吃",
+    },
+    "判断式": {
+        "desc": "一句话给结论，然后用例子撑住，不证明只举例",
+        "when": "你有一句想说的话，读者需要的是共鸣而不是论证",
+        "reader": "「说得对，就是这个理」",
+        "skeleton": "一句断语 → 例1 → 例2 → 例3 → 回扣断语",
+        "words": "600-1200",
+        "example": "人最强的免疫力，是凡事往好处想",
+    },
+    "实测式": {
+        "desc": "我亲自试了，把过程和结果写出来",
+        "when": "作者提供了自己真实操作的记录，能核实过程、条件和结果。媒体体验只能署名转述",
+        "reader": "「他真试了，我想知道结果」",
+        "skeleton": "为什么试 → 怎么试的（具体步骤）→ 结果（带数字）→ 我的判断",
+        "words": "1500-2500",
+        "example": "深度实测GPT-6.2 Astra，OpenAI在偏科的道路上越走越远了",
+    },
+    "故事式": {
+        "desc": "讲一个具体的人，从场景进入，不急于给结论",
+        "when": "有一个具体的人（最好是你认识的），经历完整",
+        "reader": "「这个人后来怎么样了」",
+        "skeleton": "具体场景 → 发生了什么 → 转折 → 落点（观点从故事里长出来）",
+        "words": "1500-3000",
+        "example": "1982年秋天，美国芝加哥",
+    },
+    "清单式": {
+        "desc": "并列若干条目，最后必须归纳",
+        "when": "有多条彼此独立的信息，读者要能跳着找自己那条",
+        "reader": "「我要找跟我有关的那条」",
+        "skeleton": "总述（为什么值得看）→ 条目（每条独立完整）→ 归纳（连起来说明什么）",
+        "words": "1000-2000",
+        "example": "深圳APEC领导人会议今日开幕，你必须知道的10件事",
+    },
+    "介绍型": {
+        "desc": "介绍一个产品 / 工具 / 概念。关键不是罗列功能，是让它落在一个具体的人身上",
+        "when": "有一个东西值得说，而且你能说清它替谁解决了什么麻烦",
+        "reader": "「这东西跟我有什么关系」",
+        "skeleton": "一个具体的人遇到的具体麻烦 → 这东西是什么（一句话，不给参数）"
+                    " → 它怎么解决的（跟着一个具体动作走一遍）→ 代价和门槛（诚实说）"
+                    " → 适合谁、不适合谁",
+        "words": "1500-2500",
+        "example": "实测 Kimi K3.1 Pro，国模终于继续卷旗舰（APPSO）",
+        "trap": "最容易写成说明书：罗列功能、参数、模块。"
+                "判断标准——全文有没有一个具体的人在做事？没有就是说明书。",
+    },
+    "教程型": {
+        "desc": "教一个方法或步骤，读者看完能自己动手",
+        "when": "有一套可复用的做法，而且你能说清每一步的判断标准",
+        "reader": "「我照着做能不能成」",
+        "skeleton": "做完能得到什么（具体结果）→ 前置条件（要准备什么）"
+                    " → 步骤（每步可执行，带判断标准）→ 最容易错的那一步"
+                    " → 怎么知道做对了",
+        "words": "1200-2500",
+        "example": "医生教你只花百元，把心脑血管的底牌全查清（鹤立烟雨）",
+        "trap": "最容易写成目录：第一步第二步第三步，但每步都没有判断标准。"
+                "判断标准——读者照着做，中途卡住时知道怎么判断自己做对没有吗？",
+    },
+    "格言式": {
+        "desc": "分条批评 + 断言 + 格言收口。不讲故事、不举例、不解释",
+        "when": "有一批想骂/想劝的行为，读者需要的是替他说出来，不是求证明",
+        "reader": "「说得对，我身边就有这种人」",
+        "skeleton": "总起（一句老话或一个判断）"
+                    " → 分条 3-5 条（每条：这类人的行为 → 和他们相处的后果 → 一句收口格言）"
+                    " → 结尾（把每条压成一句排比 + 一句祝愿）",
+        "words": "240-1000",
+        "example": "人老了，不要同这「四个人」一块吃饭；做人，别太奸",
+        "trap": "最容易写成讲道理的长文——一旦开始解释「为什么」，这个类型就崩了。"
+                "判断标准：全文有没有出现具体的人名、时间、地点、数字？有就是写错了。"
+                "这个类型**故意不要细节**：它给的是判决，不是证据。",
+    },
+    "共鸣式": {
+        "desc": "一个场景、一个细节，把情绪留给读者自己补",
+        "when": "一种说不清的情绪，讲道理就散了，只能靠场景传达",
+        "reader": "「这就是我的感觉」",
+        "skeleton": "一个场景 → 一个细节 → 留白（不解释、不总结）",
+        "words": "500-1200",
+        "example": "想你的夜",
+    },
 }
+
 
 DIRECTIONS = {
     "共情": {
         "desc": "读者的同类处境。写「我也这样」，不写「你应该这样」。",
         "reader": "有同样处境的人",
+        # when / must 两个字段（2026-11-30 加）：吸收 bigpeng-hot-gzh 的
+        # 「何时用 + 正文要兑现」设计。原来只有一句 desc，等于只说了方向叫什么、
+        # 没说「什么素材该用它」和「用了它正文必须做到什么」——
+        # 结果选题阶段选了方向，写稿阶段只收到一个名字，写出来照样空。
+        "when": "素材里有一群人共同经历过、而且有明显情绪落差（委屈/后悔/释然）时用。",
+        "must": "写出那个处境里一个具体动作或一句心里话（谁、在什么时候、做了什么），"
+                "让读者认出自己；不能只总结感受、不能通篇说「我们都太累了」这种空话。",
     },
     "拆解": {
         "desc": "把现象拆成结构。读者看完会想「原来是这么回事」。",
         "reader": "想知道为什么的人",
+        "when": "素材表面是一个现象/数字/结果，但背后的机制不为人知时用。",
+        "must": "给出可以一条条数清的因果链（因为 A 所以 B，B 又导致 C），"
+                "每一环都要有素材里的事实或数据撑着；不能只说「这里面水很深」。",
     },
     "反差": {
         "desc": "找出和常识相反的那一面。读者会想「居然是这样」。",
         "reader": "喜欢意外感的人",
+        "when": "大家的默认理解与事实相反，且素材里有能证明「反过来」的硬证据时用。",
+        "must": "先把「大家以为的」明确立出来，再拿证据推翻，最后解释为什么会反过来。"
+                "反转必须给机制，不能只甩一个意外结论就走。",
     },
     "代价": {
         "desc": "谁在为这件事付出什么。读者会想「原来有人要承担」。",
         "reader": "关心后果的人",
+        "when": "素材里有人为一个选择/一件事付出了具体、可量化的代价时用。",
+        "must": "把代价落到具体的人、具体的时间点和具体的损失上"
+                "（谁、几年、多少钱/多少健康/多少关系）；不能泛泛说「代价很大」。",
     },
-    "时间": {
-        "desc": "放在更长的时间线上看。读者会想「原来这不是新鲜事」。",
-        "reader": "关心变化的人",
-    },
-    "旁观": {
-        "desc": "站在局外看这件事本身为什么值得讨论。读者会想「这确实有点意思」。",
-        "reader": "喜欢看热闹也看门道的人",
+    "实用": {
+        "desc": "给一套能照着做的方法或建议。读者看完能直接上手。",
+        "reader": "想要现成办法的人",
+        "when": "素材里有一套可复述的做法、判断标准或现成话术时用。",
+        "must": "给出 N 条可执行的做法（条数要与标题承诺一致），"
+                "每条说清什么时候用、怎么说/怎么做；不能只有「要多沟通」这类正确但没法执行的建议。",
     },
 }
 
-# 自动批量时每个素材出 2 个选题，方向必须不同。这里给组合，保证不撞。
-DIRECTION_PAIRS = [
-    ("共情", "拆解"),
-    ("反差", "代价"),
-    ("时间", "旁观"),
-    ("拆解", "反差"),
-    ("共情", "时间"),
-]
-
-# 方向总数。手工生成时用户可填 1-6，超出这个数就夹住。
+# 方向总数。生成选题时用户可填 1 到 MAX_TOPICS_PER_MATERIAL（--per），超出这个数就夹住。
+# 方向本身不再机器轮换——由 Agent 根据素材自选（见 build_analysis_prompt）。
 MAX_TOPICS_PER_MATERIAL = len(DIRECTIONS)
-
-
-def pick_directions(n, seed=0):
-    """取 n 个互不重复的方向。
-
-    为什么要跨组取：DIRECTION_PAIRS 是给「出 2 个」设计的配对，
-    用户要 3 个、4 个的时候不能只把第 0 组加长——那样会撞方向。
-    这里按配对表的顺序轮着取，保证前几个方向不同。
-
-    n=2 时结果和原来的 DIRECTION_PAIRS[seed % len] 完全一致，
-    不影响自动批量的既有行为。
-    """
-    try:
-        n = int(n)
-    except (TypeError, ValueError):
-        n = 2
-    n = max(1, min(MAX_TOPICS_PER_MATERIAL, n))
-
-    if n == 2:
-        # 走老路径，保持自动批量的分组不变
-        return list(DIRECTION_PAIRS[seed % len(DIRECTION_PAIRS)])
-
-    out = []
-    # 先按配对表顺序铺开，配对的顺序本身就是「差异最大」的排序
-    for pair in DIRECTION_PAIRS:
-        for d in pair:
-            if d not in out:
-                out.append(d)
-            if len(out) >= n:
-                return out
-    # 兜底：把没铺到的方向补上（正常不会走到）
-    for d in DIRECTIONS:
-        if d not in out:
-            out.append(d)
-        if len(out) >= n:
-            break
-    return out
 
 
 # ── ① 补全素材 ───────────────────────────────────────────────────────
@@ -321,9 +402,183 @@ def guess_tracks(title, full_text="", top=3):
 
 
 def guess_track(title, full_text=""):
-    """单赛道判断（保留给旧调用点）。没有命中时返回「文化与生活」。"""
+    """单赛道判断（保留给旧调用点）。
+
+    **没命中就返回空串，不再兜底「文化与生活」**（2026-12-02 修）。
+
+    为什么必须去掉兜底
+    ------------------
+    原来 `return cands[0]["track"] if cands else "文化与生活"` ——
+    这个兜底值会被当成**事实**写进给 Agent 的素材块（「赛道：文化与生活」），
+    Agent 照着它落库，于是整批选题的赛道全是「文化与生活」。
+
+    实测 2026-12-02：当天 20 个选题里 18 个是「文化与生活」，
+    其中比亚迪/方程豹/车市（6 条）该是财经与商业、国少足球（2 条）该是体育、
+    党委换届（2 条）该是时事与社会、高温/入室案（3 条）该是社会民生。
+    判错赛道 → 写作技能与风格路由全跑偏，配图角色也可能挂到别的号上。
+
+    返回空串后，素材块会显示「赛道：（需你判断）」，
+    由 Agent 按内容从 15 个赛道里挑一个并显式传 --track 落库。
+    """
     cands = guess_tracks(title, full_text, top=1)
-    return cands[0]["track"] if cands else "文化与生活"
+    return cands[0]["track"] if cands else ""
+
+
+# ── 灵感的素材装载（2026-11-21 加）────────────────────────────────────
+# 为什么灵感要单独一套，而不是复用热榜的 material 结构
+# ------------------------------------------------------------
+# 热榜的输入是**一条外部事实**：标题+链接，事实在文章里，缺了就去搜。
+# 灵感的输入是**作者的一句判断**：「地板革」「读书的力量」。
+#   · 它没有"原文"可搜 —— 拿「地板革」去 web_search 只会搜到一堆广告；
+#   · 它本身就是观点，不是待查证的事实；
+#   · 它关联的爆文是**参考素材**（用来取证据），不是主角。
+# 所以两者的四步流程方向是反的：热榜「先补事实→再提炼命题」，
+# 灵感「先澄清判断→再找支撑它的事实」。混用会让 Agent 去搜灵感本身。
+def load_snapshot_rows():
+    """爆文库快照按 key 建索引，供灵感反查参考素材。"""
+    path = os.path.join(PLUGIN, "lib", "gzh-hot.snapshot.json")
+    idx = {}
+    try:
+        data = json.load(io.open(path, encoding="utf-8"))
+    except Exception:
+        return idx
+    for rows in (data.get("byDate") or {}).values():
+        for r in rows or []:
+            k = r.get("key")
+            if k:
+                idx[k] = r
+    return idx
+
+
+def load_inspiration_material(conn, preset):
+    """把一条灵感笔记装成 pipeline 的 material。
+
+    preset 形如 {kind:'inspiration', inspirationId:12, text:'...'}。
+    返回 (material, brief)，取不到返回 (None, None)。
+
+    关键点：
+      · body 用灵感**全文**，不用 topic_jobs.title 那个截断到 60 字的版本；
+      · viewpoint 默认就是灵感原文 —— 用户没改的话，观点即灵感本身；
+      · facts 预填来源爆文的摘要，作为「参考素材」的起点（可核验的事实锚点）；
+      · source_type='inspiration'，让下游能区分「作者念头」与「外部热点」。
+    """
+    iid = preset.get("inspirationId")
+    if not iid:
+        return None, None
+    row = conn.execute("SELECT * FROM inspirations WHERE id=?", (iid,)).fetchone()
+    if not row:
+        return None, None
+
+    text = (row["text"] or "").strip()
+    src = {}
+    try:
+        src = json.loads(row["source_json"] or "{}") or {}
+    except Exception:
+        src = {}
+
+    # 参考素材：来源爆文在快照里的摘要（有 key 才查得到）
+    ref_facts, ref_title, ref_url = [], "", ""
+    if src:
+        ref_title = (src.get("title") or "").strip()
+        ref_url = (src.get("url") or "").strip()
+        snap = load_snapshot_rows().get(src.get("key") or "")
+        if snap:
+            sm = (snap.get("summary") or "").strip()
+            if sm:
+                ref_facts.append(f"【参考素材·{snap.get('account') or src.get('account') or '来源'}】{sm}")
+            if snap.get("readLabel"):
+                ref_facts.append(f"来源文章阅读量：{snap.get('readLabel')}，点赞 {snap.get('like') or 0}")
+            if not ref_title:
+                ref_title = (snap.get("title") or "").strip()
+
+    material = {
+        # title 保留灵感原文的前 40 字：它在指令里只作为「这条灵感的标题」展示，
+        # 真正喂给 Agent 的正文是下面的 body。
+        "title": text[:40],
+        "body": text,
+        "platform": "灵感笔记",
+        "url": ref_url,
+        "track": (row["track"] or ""),
+        "desc": text,
+        "source_key": "insp:%s" % iid,
+        "source_type": "inspiration",
+        "kind": "inspiration",
+        # 参考素材（关联爆文），不是灵感本身的事实
+        "ref_title": ref_title,
+        "ref_url": ref_url,
+        "ref_facts": ref_facts,
+    }
+    # 灵感本身没有可搜的原文，禁止走「补全素材」那一步
+    material["no_search"] = True
+    return material, None
+
+
+def find_similar_bench(conn, title, limit=5):
+    """按素材标题找同题材对标爆文，只取「写法特征」，不取正文素材。
+
+    参考的是「怎么写」，不是「写什么」——所以只返回标题、字数、账号名，
+    **绝不返回 body_md / facts_json / digest 里的具体内容**。
+    标题本身就是最强的写法参照：它告诉 Agent 同题材爆文用什么方向切入、
+    用什么公式起钩、把读者往哪个点引。正文进了指令，Agent 就可能去搬素材，
+    那就从「学套路」滑成「抄内容」了。
+
+    匹配策略：用标题里的实义关键词（去停用词后 ≥2 字的词）去 bench_articles
+    的标题里找交集，命中 ≥1 个关键词就算同题材。找不到就返回空，不强凑。
+    """
+    if conn is None or not title:
+        return []
+
+    STOP = set("的了是在有和就都而及与或一个不也很还又更这那之为于从到把被让当对因为所以如果虽然但是不过"
+               "可以需要应该已经正在没有自己我们你们他们它们什么怎么为什么哪些哪个多少几件个条次天年月日"
+               "事情问题办法方法方式原因结果情况状态时候东西内容是否能否别只盯就做别别再又再")
+    def kws(text):
+        # 中文没有空格分词，用「2/3 字滑窗」切出候选片段，再滤掉纯停用词。
+        # 比正则整串切更准：能把「夫妻关系」「越来越差」这种实义片段摘出来。
+        s = re.sub(r"[^\u4e00-\u9fff]", "", text or "")
+        toks = []
+        for w in (2, 3):
+            for i in range(0, len(s) - w + 1):
+                seg = s[i:i + w]
+                if seg not in STOP and not any(c in STOP for c in seg if len(seg) == 2 and seg[0] in STOP):
+                    toks.append(seg)
+        # 去重保序
+        seen = set()
+        out = []
+        for t in toks:
+            if t not in seen:
+                seen.add(t)
+                out.append(t)
+        return out
+
+    title_kws = set(kws(title))
+    if not title_kws:
+        return []
+
+    try:
+        rows = conn.execute(
+            "SELECT a.title, a.word_count, b.name AS account "
+            "FROM bench_articles a LEFT JOIN bench_accounts b ON b.id = a.account_id "
+            "WHERE a.is_image_post = 0 AND a.title IS NOT NULL AND a.title != '' "
+            "ORDER BY a.id DESC LIMIT 400"
+        ).fetchall()
+    except Exception:
+        return []
+
+    hits = []
+    for r in rows:
+        rt = (r["title"] or "").strip()
+        if rt == title.strip():
+            continue  # 排除素材本身（如果标题恰好是同一篇）
+        overlap = title_kws & set(kws(rt))
+        if overlap:
+            hits.append({
+                "title": rt,
+                "words": r["word_count"] or "",
+                "account": r["account"] or "",
+            })
+        if len(hits) >= limit:
+            break
+    return hits
 
 
 def build_brief_block(brief):
@@ -353,7 +608,7 @@ def build_brief_block(brief):
         lines.append("**个人观点（选题的立场必须和它一致）**")
         lines.append(f"> {viewpoint}")
         lines.append("")
-        lines.append("每个选题的 viewpoint 都要从这句话长出来。")
+        lines.append("每个选题的 viewpoint 都要体现这句话的原意。")
         lines.append("如果素材事实和这个观点有冲突，如实指出来，不要硬凑。")
         lines.append("")
 
@@ -377,142 +632,11 @@ def build_brief_block(brief):
     return chr(10).join(lines) + chr(10)
 
 
-def build_analysis_prompt(material, directions, brief=None):
-    """生成给 Agent 的四步加工指令。
-
-    brief：用户手填的角度 / 观点 / 排除项。为空时行为与旧版一致。
-    """
-    title = material.get("title", "")
-    platform = material.get("platform", "")
-    # URL 砍掉查询串：热榜链接带一长串追踪参数，喂给 Agent 只是噪音
-    url = (material.get("url") or "").split("?")[0]
-    track = (material.get("track", "")
-             or guess_track(title, material.get("desc") or ""))
-    # 素材 key 要写进指令，让 Agent 在产出 JSON 时原样带回，
-    # 否则落库时来源会丢失（2026-11-10 踩过：全库 source_key 都是 agent）。
-    source_key = material.get("source_key", "") or ""
-    if not source_key:
-        # 兜底：没有 key 就用平台+标题拼一个，至少能看出从哪来
-        source_key = f"{platform or '未知'}@{title[:20]}"
-
-    STRUCT_NAME = {"story": "故事→观点", "problem": "问题→拆解答案",
-                   "counter": "现象→反直觉判断", "list": "逐条清单→归纳",
-                   "timeline": "时间线→落点", "contrast": "对比→分栏"}
-    dir_text = "\n".join(
-        f"  · **{d}** —— {DIRECTIONS[d]['desc']}"
-        f"　推荐结构：{STRUCT_NAME.get(DIRECTION_STRUCTURE.get(d, ''), '自选')}"
-        for d in directions
-    )
-
-    brief_block = build_brief_block(brief)
-
-    need_search = needs_enrich(title)
-    search_step = ""
-    if need_search:
-        search_step = f"""
-### ① 补全素材（必做）
-
-这条标题信息量不足，**先用 web_search 搜原文**，拿到：
-- 具体时间、地点
-- 当事人原话
-- 具体数字
-- 事情经过
-
-搜索词：`{title}`
-"""
-
-    return f"""# 选题加工任务
-
-## 素材
-
-- 标题：{title}
-- 平台：{platform}
-- 赛道：{track}
-- 原文：{url or '（无）'}
-- 素材 key：{source_key}
-
-**必须原样记住上面五项。** 产出 JSON 时在 material 段里逐字带回
-（见文末输出格式），选题落库后靠它回溯到原始热榜条目。
-不要改写 key，不要留空，不要用 agent 代替。
-{search_step}{brief_block}
-### ② 拆解素材
-
-把素材拆成三部分，**不要概括，要具体**：
-
-1. **已知事实**：时间、人物、数字、原话、动作。逐条列。
-2. **缺口**：写作前还必须补什么？（找不到就明说缺）
-3. **公共命题**：这条素材能触达哪些**更大的命题**？
-   给 2-3 个候选，每个一句话。
-   例：「赵丽颖哄自己上班」→ ① 上班的普遍痛苦 ② 成年人靠自我哄骗维持运转 ③ 明星的接地气也是表演
-
-### ③ 定方向（差异化在这里）
-
-从上面的命题里，挑 **{len(directions)} 个方向不同**的做选题：
-
-{dir_text}
-
-**硬要求：{len(directions)} 个选题必须对同一批事实给出不同解读。**
-如果几个选题读起来是同一个调性、只是换了措辞，就是没做到差异化，重写。
-
-### ④ 出选题：先定观点，再配标题
-
-**观点是选题的核心，不是可选项。**
-
-一个没有观点的选题，写成文章必然是「资讯整理」：把相关事实摆一摆，加两句评论。
-每一节都能自圆其说，但连起来没有方向——读者读完不知道你想说什么。
-
-所以顺序是：**先写作者观点，再配标题。**
-
-#### 作者观点（viewpoint）：必填，选题的核心
-
-用**一句判断句**说清这篇文章要让读者记住什么。四个条件，缺一不可：
-
-**1. 是判断句，不是短语**
-- ✗「季节性健康建议」—— 这是主题（名词短语）
-- ✗「立冬之后应该早睡」—— 这是常识（没人反对，等于没说）
-- ✓「冬天早上起不来不是懒，但也别硬起」—— 这是主张
-
-**2. 能被反驳**
-写完自问：谁会跳出来说「不对」？
-说得出反对者，才算观点。说不上来，说明这是常识或废话。
-
-**3. 指向一个动作或立场**
-读者读完知道「那我该怎么办」，或「那我该怎么看」。两者至少占一个。
-
-**4. 不含空泛词**
-「值得」「应该」「很重要」「需要重视」「不容忽视」——这些是主题词，不是主张。
-出现了就重写。
-
-**终检**：把这句话单独给一个没看过文章的人看。
-他能不能说出「所以这篇文章大概在讲什么，作者站哪边」？说不出就是不合格。
-
-#### 切入角度（angle）：必填，独立于「读者为什么点」
-
-**从谁的视角、从哪个场景进入这篇文章。** 这是「怎么写」，不是「读者为什么点」。
-
-- ✗ 和「读者为什么点」写成同一句（那等于没设计角度）
-- ✓「从我早上按了三次闹钟那一刻开始」
-- ✓「从医生的三条建议逐条拆开」
-
-#### 其余字段
-
-| 项 | 要求 |
-|---|---|
-| 标题 | 见下方「标题 10 条公式」——**按公式的结构写，不是按风格形容词写** |
-| 公共命题 | 这条素材触达的更大命题（是话题范畴，不是主张） |
-| 方向 | 共情 / 拆解 / 反差 / 代价 / 时间 / 旁观 |
-| 读者为什么点 | **具体到内心独白**，不要「想了解」这种空话 |
-| 读完多知道什么 | 不能是「知道了这件事」，要「理解了什么」。**必须和 viewpoint 呼应，不能各说各的** |
-| 为什么会转发 | 转发时他会说什么话 |
-| 四维评分 | 情绪势能 / 差异化 / 受众基数 / 时效窗口，各 0-5 分 |
-
-**评分的及格线**（教程标准）：
-- 及格 = 情绪势能 ≥3 **或** 受众基数 ≥3
-- 优秀 = 及格 **且** 差异化 ≥3
-
+# 标题公式全文（从主指令拆出，2026-11-23）。build_title_prompt 运行时拼入。
+TITLE_FORMULAS_BLOCK = '''
 ### 标题 10 条公式（**必读，标题按这个写**）
 
-来源：拆解 1 万篇 10W+ 文章的归纳。**10 条全部可用**，按素材特征选最贴合的 5 条。
+**10 条公式全部可用**，按素材特征选最贴合的 5 条。
 
 分类维度不是修辞手法，是**读者能拿走什么**：
 
@@ -610,6 +734,490 @@ def build_analysis_prompt(material, directions, brief=None):
 - 前 12 字里有没有钩子？（手机列表只显示这么宽）
 - 答案是不是说完了？说完了就没人点
 - 有没有在**吆喝自己的内容**（「值得看清」「别不当回事」）？有就改成直接给内容
+'''
+
+
+# ── 标题独立生成步骤（2026-11-23 从主指令拆出）──────────────────────
+# 为什么拆：单条选题指令塞了 6 方向 + 9 类型 + 10 公式 + 判据表 + 硬禁，
+# 规则密度超过 Agent 稳定遵循的上限。实测（#152-154）Agent 会无视公式表，
+# 按老习惯输出 style 标签。拆成独立步骤后，每条指令只承载一类规则。
+def build_title_prompt(topic_row):
+    """给一个已落库的选题生成「按公式写标题」的独立指令。
+
+    topic_row：topics 表的一行（dict），需要 id / title / angle / reader_why_click /
+    reader_what_get / viewpoint / article_form / direction / source_key。
+    """
+    t = topic_row or {}
+    return """# 标题生成任务（独立步骤，只写标题，不写正文）
+
+## 选题信息
+
+- 选题 ID：{topic_id}
+- 工作标题：{title}
+- 切入角度：{angle}
+- 文章类型：{form}
+- 方向：{direction}
+- 读者为什么点：{click}
+- 读完得到什么：{get}
+- 中心判断：{viewpoint}
+- 素材 key：{key}
+
+{block}
+
+## 输出格式
+
+严格按下面的 JSON 输出，不要加解释文字：
+
+```json
+{{
+  "topic_id": {topic_id},
+  "source_key": "原样带回上方素材 key",
+  "titles": [
+    {{"title": "候选1", "formula": "03", "formula_name": "熟悉事+意外结果"}},
+    {{"title": "候选2", "formula": "07", "formula_name": "普通人+不寻常结果+过程"}},
+    {{"title": "候选3", "formula": "06", "formula_name": "熟悉物+没想过的问题"}},
+    {{"title": "候选4", "formula": "10", "formula_name": "一句干脆的判断"}},
+    {{"title": "候选5", "formula": "05", "formula_name": "羡慕状态+共同点"}}
+  ],
+  "best_title": "5 条里评分最高的那条"
+}}
+```
+
+写完用 `python dsh-workbench/tools/topic-pipeline.py --save-titles --json <文件>` 落库。
+""".format(
+        topic_id=t.get('id') or 0,
+        title=t.get('title') or '（无）',
+        angle=t.get('angle') or '（无）',
+        form=t.get('article_form') or '（未定）',
+        direction=t.get('direction') or t.get('topic_role') or '（未定）',
+        click=t.get('reader_why_click') or '（无）',
+        get=t.get('reader_what_get') or '（无）',
+        viewpoint=t.get('viewpoint') or '（无）',
+        key=t.get('source_key') or '',
+        block=TITLE_FORMULAS_BLOCK,
+    )
+
+
+def build_analysis_prompt(material, directions, brief=None, conn=None):
+    """生成给 Agent 的四步加工指令。
+
+    brief：用户手填的角度 / 观点 / 排除项。为空时行为与旧版一致。
+    conn：可选，数据库连接。传入时会在指令里附「同题材对标爆文的写法参照」，
+          让 Agent 参考别人怎么切入、怎么起钩——只学写法，不搬素材。
+    """
+    title = material.get("title", "")
+    platform = material.get("platform", "")
+    # URL 砍掉查询串：热榜链接带一长串追踪参数，喂给 Agent 只是噪音
+    url = (material.get("url") or "").split("?")[0]
+    track = (material.get("track", "")
+             or guess_track(title, material.get("desc") or ""))
+    # 素材 key 要写进指令，让 Agent 在产出 JSON 时原样带回，
+    # 否则落库时来源会丢失（2026-11-10 踩过：全库 source_key 都是 agent）。
+    source_key = material.get("source_key", "") or ""
+    if not source_key:
+        # 兜底：没有 key 就用平台+标题拼一个，至少能看出从哪来
+        source_key = f"{platform or '未知'}@{title[:20]}"
+
+    # 方向菜单：**始终列全 5 个方向**，让 Agent 根据素材自选，而不是机器替它选。
+    # 以前这里只列机器预选的那 2 个方向（DIRECTION_PAIRS 轮换），Agent 看不见
+    # 其余方向，等于被剥夺了「这条素材到底适合哪个方向」的判断权——
+    # 一条反差极强的素材，若被派到「共情」，就只能硬写，出不来好选题。
+    dir_text = "\n".join(
+        f"  · **{d}** —— {DIRECTIONS[d]['desc']}"
+        f"（读者：{DIRECTIONS[d]['reader']}）\n"
+        f"      什么时候用：{DIRECTIONS[d]['when']}\n"
+        f"      正文必须兑现：{DIRECTIONS[d]['must']}\n"
+        f"      推荐结构：{STRUCTURES.get(DIRECTION_STRUCTURE.get(d, ''), '自选')}"
+        for d in DIRECTIONS
+    )
+
+    # 文章类型清单（2026-11-20 加）
+    #
+    # 为什么要单独一层：方向定「从哪看」，类型定「怎么讲」。
+    # 同一个方向可以写成不同类型 —— 反差方向既能写辟谣式，也能写实测式。
+    # 不定类型，Agent 会默认写成「介绍型」，而真实爆文里几乎没有这一类。
+    form_text = "\n".join(
+        f"  · **{k}** —— {v['desc']}\n"
+        f"      什么时候用：{v['when']}\n"
+        f"      读者心理：{v['reader']}\n"
+        f"      骨架：{v['skeleton']}　篇幅：{v['words']} 字\n"
+        f"      真实例子：{v['example']}"
+        for k, v in ARTICLE_FORMS.items()
+    )
+
+    brief_block = build_brief_block(brief)
+
+    is_insp = (material.get("kind") == "inspiration")
+    is_remix = (material.get("kind") == "remix")
+
+    # 同题材对标爆文的写法参照（只学写法，不搬素材）。
+    # 只在「有库连接 + 非灵感/非二创」时查——灵感是作者自己的判断，
+    # 参考别人写什么反而会带偏；二创本来就对标单篇原文，不重复查。
+    similar = []
+    if conn is not None and not is_insp and material.get("kind") != "remix":
+        similar = find_similar_bench(conn, title)
+    similar_block = ""
+    if similar:
+        lines = ["", "### 参考：同题材爆文是怎么写的（只学写法，绝不搬素材）", "",
+                 "下面是「对标账号库」里和这条素材**同题材**的爆文标题。",
+                 "它们的作用只有一个：告诉你这道题别人从哪个方向切、用什么钩子起头、",
+                 "把读者往哪个点引。**你只能参考它们的写法（方向、角度、起钩、落点），", 
+                 "不得复述、搬运、改写这些爆文的任何句子、案例、数据、原文。**",
+                 "你的选题必须基于上面这条素材自己的事实，不基于这些爆文的内容。", ""]
+        for s in similar:
+            meta = (s.get("account") or "") + (" · " + str(s.get("words")) + "字" if s.get("words") else "")
+            lines.append(f"  - {s.get('title')}" + (f"（{meta}）" if meta else ""))
+        similar_block = "\n".join(lines)
+
+    # 二创（对标原文）的硬底线：不抄内容，原创度 ≥85%（2026-11-25 加）。
+    # 这条**无条件生效**，不挂在 fact/empathy 分支里——之前只挂在共情类分支，
+    # 一旦素材被判成事实类，这条「不抄」约束就失效了，二创会复述原文。
+    # 同主题、同类型、同观点都可以，但案例/故事/人物/数据/细节/原话必须全新。
+    remix_block = ""
+    if is_remix:
+        remix_block = """### 二创底线：不抄内容，原创度 ≥85%（本条无条件生效）
+
+这是**对标二创**，不是复述。下面这篇原文只是你的**起点**，不是你的答案。
+
+- **可以**：同主题、同类型、同观点、同一种情绪处境。
+- **不可以**：照搬原文的案例、故事、人物、具体数字、细节、原话。这些必须**全部换成新的**。
+- **原创度 ≥85%**：如果把你产出的选题和原文摆在一起，读者能一眼看出「这是两篇不同的文章、只是撞了主题」，才算过关；如果读起来像「把原文换个说法重讲一遍」，就作废重写。
+- **换法**：换案例（用原文没有的新人新事）、换判断（给原文没有、甚至相反的结论）、换落点（落到原文没碰过的读者处境）。
+
+"""
+
+    # 灵感场景下，个人观点默认就是灵感原文。若两处一致，
+    # 把 brief 里的 viewpoint 去掉 —— 素材段已经完整写过一遍，
+    # 再在「用户要求」里重复整段，Agent 会以为是两个不同的要求。
+    if is_insp and brief:
+        _bv = (brief.get("viewpoint") or "").strip()
+        _body = (material.get("body") or "").strip()
+        if _bv and (_bv == _body or _body.startswith(_bv[:80])):
+            brief = {k: v for k, v in brief.items() if k != "viewpoint"}
+            brief_block = build_brief_block(brief)
+
+    # ── 素材展示（统一，不再按入口预判性质）────────────────────
+    # 入口（热榜/灵感/二创）只决定「素材原文怎么展示」，不再决定
+    # 「这条素材是事实还是观点」。是事实还是共情，交给第〇步让 Agent 自判。
+    body = (material.get("body") or "").strip()
+    ref_title = (material.get("ref_title") or "").strip()
+    ref_url = (material.get("ref_url") or "").strip()
+    ref_facts = material.get("ref_facts") or []
+    ref_block = "\n".join(f"  - {x}" for x in ref_facts) if ref_facts else "  - （无）"
+
+    if body:
+        # 有全文（灵感 / 对标二创）：原文整段展示
+        mat_block = f"""## 素材原文
+
+- 标题：{title}
+- 平台：{platform}
+- 赛道：{track or '（素材未匹配到关键词，**这一项必须由你按内容判断**）'}
+- 素材 key：{source_key}
+{'- 来源文章：' + ref_title if ref_title else ''}
+{'- 链接：' + (ref_url or '（无）')}
+
+**原文全文如下**（这就是这条素材的完整内容，别再搜原文）：
+
+{body}
+
+**必须原样记住上面的 key、平台、链接。** 产出 JSON 时在 material 段里逐字带回。
+不要改写 key，不要留空，不要用 agent 代替。"""
+    else:
+        # 没有全文（热榜，只有标题）：给标题+链接
+        mat_block = f"""## 素材
+
+- 标题：{title}
+- 平台：{platform}
+- 赛道：{track or '（素材未匹配到关键词，**这一项必须由你按内容判断**）'}
+- 原文：{url or '（无）'}
+- 素材 key：{source_key}
+
+**必须原样记住上面五项。** 产出 JSON 时在 material 段里逐字带回
+（见文末输出格式），选题落库后靠它回溯到原始热榜条目。
+不要改写 key，不要留空，不要用 agent 代替。"""
+
+    # ── 两套加工流程（由第〇步判定的 material_kind 决定走哪套）──
+    # 事实类：忠于事实；共情类：素材只当引子、正文全新创作。
+    # 两套都写进指令，Agent 在第〇步判定后，走对应那一套。
+    fact_steps = """### 走「事实类」流程（material_kind = fact）
+
+素材里的事件、数字、原话是能核验的，**必须忠于事实**：
+
+1. 如果上面只有标题没有全文，先用 web_search 搜原文，拿到时间、地点、当事人原话、具体数字、事情经过。搜不到就明说「搜不到」，不要编。
+2. 逐条列出**已知事实**（时间、人物、数字、原话、动作），再列出**缺口**（写作前还要补什么）。
+3. 提炼 2-3 个**公共命题**。
+4. 方向围绕「对同一批事实给出不同解读」展开——不能编造事实来凑角度。"""
+
+    empathy_steps = """### 走「共情类」流程（material_kind = empathy）
+
+素材只是**话题引子**，正文要**全新创作**，不能照搬原文的案例、人物、细节、结论：
+
+1. 提炼这条素材触达的**话题**和**读者的情绪处境**（不是复述原文案例）。
+2. 想清楚「读者读完要拿到什么原文没给的东西」——**增量检查**：如果选题只是把原文换个说法重讲一遍，就作废重想。增量来源三选一：换案例（用原文没有的新人新事）、换判断（给原文没有的、甚至相反的结论）、换落点（落到原文没碰过的读者处境）。
+3. 案例、经历、细节、结论都可以基于「作者的经历」重写甚至虚构（作者不是万能，经历有空缺正常），但要能让读者代入「这就是我」。**不要向读者点破这是虚构。**
+4. 方向围绕「同一种情绪处境的不同承载方式」展开。"""
+
+    step1 = ""
+    step2 = fact_steps + "\n\n" + empathy_steps + "\n\n**按第〇步判定的 material_kind，只走上面其中一套，另一套跳过。**"
+
+    # 灵感的方向措辞也要改：热榜说「对同一批事实给出不同解读」，
+    # 灵感没有「一批事实」可解读，是同一个判断的不同承载方式。
+    # 差异化的措辞也按 material_kind 分：事实类「同一批事实不同解读」，
+    # 共情类「同一种情绪处境不同承载」。两套都写，Agent 按第〇步判定选。
+    dir_hard = (
+        f"**硬要求（按第〇步判定的 material_kind 选一条）：**\n"
+        f"- 若 material_kind = fact：{len(directions)} 个选题必须**对同一批事实给出不同解读**，\n"
+        f"  如果读起来是同一个调性、只是换了措辞，就是没做到差异化，重写。\n"
+        f"- 若 material_kind = empathy：{len(directions)} 个选题必须是**同一种情绪处境的不同承载方式**，\n"
+        f"  换切入场景、换读者对象、换论证路径都行，但不能只是把同一句话说几遍。"
+    )
+
+    # ── 素材性质自判（2026-11-23 加）────────────────────────────
+    # 这是本次改造的核心：不再按「入口」（热榜/灵感/二创）写死流程，
+    # 而是让 Agent 在选题阶段先判断这条素材是「事实类」还是「共情类」，
+    # 据此决定后面怎么加工。入口（kind）只作为「来源参考信息」，
+    # 不再决定流程走向。
+    #
+    # 事实类：忠于事实，不编数字/原话/出处；共情类：素材只当话题引子，
+    # 正文全新创作，案例、经历、细节、结论都可换新甚至虚构，
+    # 但要能让读者代入「这就是我」。
+    kind_selfcheck = """## 第〇步：先判断这条素材的性质（这决定后面所有步骤）
+
+**不要看「这条素材从哪来」（热榜/灵感/对标二创），要看「这条素材本身要什么」。**
+入口只是来源标记，不代表它该不该忠于事实。
+
+先回答一个问题：**读者点开这篇，是想知道一件「真实发生的事」，还是想被「戳中某种感受」？**
+
+- **事实类（fact）**：素材里的事件、人物、数字、原话，是网上能搜到、能核验的
+  （新闻、体育、财经、政策、产品发布、名人动态、可查证的行业事实……）。
+  → 后面**忠于事实**：不编数字、不编原话、不编出处；方向围绕「同一批事实的不同解读」展开。
+- **共情类（empathy）**：素材要打动的是读者的情绪和处境
+  （情感、人生感悟、成长故事、心理、人际、生活方式感悟……），案例真实与否不重要。
+  → 后面**素材只当话题引子**：正文全新创作，案例、经历、细节、结论都可以换新甚至虚构，
+    但要能让读者代入「这就是我」「我也有同样的经历」。作者不是万能的，经历有空缺是正常的，
+    虚构时**不要向读者点破这是虚构**。
+
+判定口诀：**要核验的、会有人来查真假的，是事实类；要共情的、读者要的是「被戳中」的，是共情类。**
+
+判定结果写进输出 JSON 的 `material.material_kind` 字段（`fact` 或 `empathy`）。
+**如果这条素材两种属性都有**（比如一条新闻背后藏着情绪），以「读者主要想得到什么」为准，
+只选一种，不要写「两者皆是」——调性只能有一个。
+
+### 正能量的总基调（两类都强制遵守）
+
+所有选题的立意必须走**正能量**方向：给读者希望、方法、出口；不贩卖焦虑、不仇恨、不撕裂、不踩别人抬自己。
+即使是写代价、写困境、写反面例子，落点也要回到「人可以怎么做、日子可以怎么过好」，而不是停在「这个社会真糟、这代人完了」。
+
+"""
+
+    return f"""# 选题加工任务
+{kind_selfcheck}
+
+{mat_block}
+{remix_block}{step1}{brief_block}
+{step2}
+{similar_block}
+
+### ③ 定方向（差异化在这里）
+
+**方向由你根据素材自己选，不是机器替你定。** 从下面 {len(DIRECTIONS)} 个方向里，
+挑出**这条素材最能让读者想看的 {len(directions)} 个**，做成 {len(directions)} 个方向不同的选题：
+
+{dir_text}
+
+**怎么选（先问素材，再问读者）**：
+1. 这条素材**最抓人的那个点**是什么？是反差（和常识相反）、是代价（谁在吃亏）、
+   是共情（我也这样）、是拆解（原来是这么回事）、还是实用（能给一套办法）？先找这个点。
+2. 读者看到这条素材，**最想接着往下看的是哪一面**？选那个方向，而不是选好写的。
+3. 选完在 `form_reason` 里写一句「为什么这条素材适合这个方向」——说不出来的，就是选错了。
+
+{dir_hard}
+
+### ③b 定文章类型（怎么讲）
+
+方向解决「从哪个视角看」，类型解决「用什么方式讲」。**两件事都要定。**
+
+同一个方向可以写成不同类型。比如「反差」方向：
+- 写成**辟谣式**：先立一个误解，再推翻它
+- 写成**实测式**：我亲自试了，结果和宣传的不一样
+
+写法完全不同，读者体验也完全不同。
+
+**不定类型的后果**：Agent 会默认写成「平铺直叙的介绍」——
+把所有信息摆一遍，读者看完记不住任何东西。
+九种类型各有各的骨架，选定一种，全文就按那个骨架走。
+
+{form_text}
+
+**选择判据（按顺序问自己）**：
+
+**先问读者要什么，再对号入座。** 定类型前先想清楚：读者读完，最想拿走的是——
+一个「判断/立场」？一套「方法/步骤」？一次「共鸣/情绪」？还是一个「答案/真相」？
+先定这个，再往下看哪条判据对得上。不要顺着 1-9 扫，扫到哪个算哪个——
+那样容易扎堆到「故事式」「清单式」，而不是真的贴合素材。
+
+1. 这个话题存在一个流传很广的误解吗？→ 有 → **辟谣式**
+2. 作者明确提供真实操作记录，能核实过程与结果吗？→ 有 → **实测式**
+3. 有一个具体的人，经历完整吗？→ 有 → **故事式**
+4. 我有一句想说的话，读者需要的是共鸣不是论证？→ 是 → **判断式**
+5. 有 5 条以上并列信息要整理？→ 有 → **清单式**
+6. 一种说不清的情绪，讲道理就散了？→ 是 → **共鸣式**
+7. 有一个东西值得说，能说清它替谁解决了什么麻烦？→ 能 → **介绍型**
+8. 有一套可复用的做法，能说清每步的判断标准？→ 能 → **教程型**
+9. 有一批想骂 / 想劝的行为，读者需要的是替他说出来？→ 是 → **格言式**
+
+**九种类型都是正当的，没有高下之分。** 决定成败的不是选哪种，是**有没有按那种类型的写法写**。
+
+**两种最容易写砸的类型，注意它们的陷阱**：
+
+**介绍型**最容易写成说明书——罗列功能、参数、模块，读者看完记不住任何东西。
+- 判断标准：全文有没有**一个具体的人在做事**？
+- 没有就是说明书。改法：让那个具体的人（你、你朋友、一个用户）带着读者走一遍。
+- ✓「我朋友装了半年一次没用过。他说打开界面不知道点哪个。我给他理了一遍：早上七点机器自己跑，你只需要挑一个。」
+- ✗「工作台支持七个渠道、二十二个分类、自动生成选题、一键排版配图。」
+
+**教程型**最容易写成目录——第一步第二步第三步，但每步都没有判断标准。
+- 判断标准：读者照着做，**中途卡住时知道怎么判断自己做对没有**？
+- 没有就是目录。改法：每一步后面跟一句「做到什么程度算对」。
+- ✓「第三，把这三样查完。查完你自己就能算出那笔账——如果算不出来，说明第二条（计发办法）没查到。」
+- ✗「第一步打开网站，第二步输入身份证，第三步点击查询。」
+
+### ④ 出选题：读者、作者、判断、大纲
+
+在 `reader_what_get` 写出读者读完能拿走的认知、方法、判断、故事落点或情绪体验。
+在 `viewpoint` 写下这篇的中心判断或创作承诺，并让标题、大纲、材料支持它。
+判断、辟谣类要说清具体主张及其依据。介绍、教程类要说清对象、适用条件和判断标准。
+故事、共鸣类可以用场景或情绪承诺，格言类可用简短判断。用户给出的立场按原意保留。
+第一人称行动、对话与实测须有作者提供的记录；缺少亲历时，可署名转述或换成资料分析。
+
+**下面四件事按顺序定，每步结果写进对应字段。注意：判断标准随「题材」和「类型」变，不是一套模板套所有。**
+
+> ⚠️ `reader_who` 和 `author_role` 是**必填字段**，不是可选项。
+> 少这两个，写稿时 Agent 拿不到「对谁说话」和「站哪说话」，
+> 就只能按通用口吻写——那篇文章的共情就没了。**每条选题都要写。**
+
+#### ① reader_who：读者是谁
+
+**一句话要求：让某一类人读到时觉得「这说的就是我」。**
+
+怎么定义，取决于这篇要跟谁说话——三种都成立，选最贴这篇的：
+
+| 这篇在做什么 | 读者怎么定义 | 例（同一件事的不同切法） |
+|---|---|---|
+| 讲一个**他没意识到的处境** | 用「他正处在什么状态」定 | 「五十岁以后突然没人找的那批人」 |
+| 讲一个**他试过却没成的办法** | 用「他试过什么、卡在哪」定 | 「贴过规矩表、三天后自己先忘的那些家长」 |
+| 讲一个**他关心但没弄明白的事** | 用「他知道什么、还缺什么」定 | 「知道存款重要、但说不清该放哪」 |
+| 讲一个**他要做决定的事** | 用「他正面临什么选择」定 | 「孩子中考完、纠结要不要复读的家庭」 |
+
+**唯一要避免的**：只写领域不写处境（「关心教育的人」「喜欢理财的人」）——
+这种定义谁都能套，等于没定义，也定不出该用什么口吻。
+
+自检：写完能不能想象出一个具体的人，他现在什么处境、正为什么事发愁？
+想不出具体的人，就是还没定准。
+
+#### ② author_role：作者站在哪个位置说话
+
+**一句话要求：读者读的时候，觉得「他和我在一边」，而不是「他站在上面指导我」。**
+
+站哪不是固定的，跟着 ① 的读者处境走：
+
+- 读者**正在难处里** → 作者站在旁边（「我也在这条路上，我说说我看到的」）
+- 读者**想弄明白一件事** → 作者站在一起找答案的位置（「我也查过，查到这些」）
+- 读者**面临选择** → 作者站在过来人但不替人做主的位置（「我当时是这么想的，你自己掂量」）
+- 读者**只是路过看个故事** → 作者就是讲故事的人（不评判、不总结）
+
+**唯一要避免的**：站在「懂得多」的位置往下讲。同一句话，位置高一寸，读者就退一步。
+
+注意这不等于要作者假装无知。可以给判断、可以给结论，
+区别只在「我踩过所以跟你说」还是「我比你懂所以教你」。
+
+#### ③ viewpoint：中心判断或创作承诺
+
+**一句话要求：它必须是这篇真正想说的那句话，而且对得上所选类型。**
+
+不同类型，「中心」长什么样不一样：
+
+- **判断式 / 辟谣式**：一个明确主张，最好有人会不同意（「口碑反转不是剧变差，是观众站的位置变了」）
+- **故事式**：一个人物＋一个落在结尾的领悟（不是先把结论说破，而是让人物走到那一步）
+- **共鸣式**：一种处境里的共同感受（不是判断对错，是把说不清的东西说出来）
+- **教程型 / 介绍型**：对象＋适用条件＋怎么判断（可以有主张，但主张是「这套办法在什么条件下有效」）
+- **格言式**：一句能立住的断语（不举证、不解释，就是要说得硬）
+
+**唯一要避免的**：写成「我要写什么」的内容说明（「写一个人重看旧剧的那个晚上」）——
+那不是中心，是任务描述，读者读完也不会有反应。
+
+自检：这句话是在说「事情的真相 / 我的判断 / 我的感受」，
+还是在说「我打算怎么安排这篇文章」？后者就不是 viewpoint。
+
+#### ④ 大纲：节与节之间要有关系
+
+**一句话要求：几节之间得是一条线，不是几个并列的点。**
+
+这条线长什么样，跟 ③ 的类型走，不是固定套路：
+
+- **拆解 / 判断式**：先摆现象 → 拆开看为什么 → 给出判断 → 说清边界
+- **故事式**：事情怎么开始 → 中间怎么变的 → 那个转折 → 落点
+- **教程 / 清单式**：总起讲清适用场景 → 逐条做法（每条独立可用）→ 怎么选、什么情况别用
+- **辟谣式**：立起那个误解 → 拿证据推翻 → 为什么大家会信 → 正确的理解
+- **共鸣式**：一个场景 → 一个细节 → 留白（不解释、不总结）
+
+**唯一要避免的**：几节其实是「同一件事换几个角度说」或者「几个不相干的例子摆一起」。
+
+自检：把第 2 节的 `gist` 单独拿出来，问「读者少了第 1 节，还能不能看懂第 2 节？」
+- 能看懂，且两节没有推进关系 → 并列，需要重排或合并
+- 必须接着第 1 节读 → 有推进，这样才对
+
+#### 切入角度（angle）：必填，独立于「读者为什么点」
+
+**从谁的视角、从哪个场景进入这篇文章。** 这是「怎么写」，不是「读者为什么点」。
+
+- ✗ 和「读者为什么点」写成同一句（那等于没设计角度）
+- ✓「从我早上按了三次闹钟那一刻开始」
+- ✓「从医生的三条建议逐条拆开」
+
+#### 大纲（outline）：一节讲完一件事，别把一节拆成好几节
+
+大纲的节数由**这篇有几个「独立论点 / 独立做法 / 独立情节段」**决定，不是由字数决定，更不是凑一个整节数。
+
+- **一节 = 一件事**。一个论点、一个做法、一个情节段，就是节。三个就是三节，四个就是四节。
+  （注意：「一件事」不等于「彼此没关系」——节与节要怎么连，见上面 ④ 的第 ④ 条。）
+- **默认 3-4 节，最多 5 节**。超过 5 节，多半是「把一个点拆成了两节」——把「为什么 A」和「A 的例子」硬拆成两节，这不是两个论点，是注水。
+- **每节要写透，不是写多**。一节 500-700 字起步（对应长文一节讲透一件事），内容不够就少开节、把每节写厚，不要靠多开节凑字数。
+- **别让两节讲同一件事**。写完大纲自检：把任意一节的 `gist` 遮住，问「少了这一节，读者会漏掉什么新东西？」答不上来（只是换角度重讲上一节），就把这节并进相邻节。
+- **清单体是唯一例外**：《庄子 10 条》《道德经 10 点》这类「N 条并列」的文章，节数等于条目数，不受 3-5 节上限限制。但普通观点文、方法文不套这个例外。
+
+反例（实测踩过）：一篇讲「社保满 15 年该不该停缴」，大纲写成 7 节——「制度含义」「养老金怎么算」「停缴 vs 续缴」「断缴带走的其他东西」……其实只有「该停」和「不该停」两条主线，7 节是同一件事反复拆。正确是 3-4 节：一句判断 + 算账 + 落点。
+
+`outline` 每个节点写 `{{heading, words, gist}}`，其中 `gist` 要写**这一节要完成的那一个论点**，不要写「引入」「过渡」「总结」这类没有实际内容的占位。
+
+**`heading`（章节标题）三条硬规矩**：
+
+1. **必须是这句要讲的实内容，不是位置或模板占位**。禁止把「开头 / 结尾 / 落点 / 引入 / 例1 / 例2 / 回扣 / 总述 / 归纳」这类骨架模板词直接当标题——标题是给读者看的，要像「汤洪波：第三次敲天宫的门」这样落在一个具体的人、事、数字或判断上。
+2. **不用「第一 / 第二 / 第三」序数词**。标题本身排在那里，顺序读者自己看得到，再写「第一、第二」就是废话。清单式、教程型也一样，直接用短语标题，不写序号。
+3. **用大白话，不用专业术语**。标题是口语，不是论文小标题。宁可短、直白，不要「结构性矛盾」「底层逻辑」这类词。
+
+#### 其余字段
+
+| 项 | 要求 |
+|---|---|
+| 标题 | 本步骤只给一个「工作标题」（能概括角度即可）。正式标题由落库后的独立步骤按 10 条公式生成，`titles` 数组留空 `[]` |
+| 公共命题 | 这条素材触达的更大命题（是话题范畴，不是主张） |
+| 方向 | 共情 / 拆解 / 反差 / 代价 / 实用（与③定方向列出的 5 个一致） |
+| 读者为什么点 | **具体到内心独白**，不要「想了解」这种空话 |
+| 读完多知道什么 | 不能是「知道了这件事」，要「理解了什么」。**必须和 viewpoint 呼应，不能各说各的** |
+| 为什么会转发 | 转发时他会说什么话 |
+| 字数（word_count） | **必须落在所选类型的篇幅区间内**（见③b 各类型的「篇幅」）。格言式 240-1000、共鸣式 500-1200、判断式 600-1200——**不要默认 1800**，那是长文类型的值。区间内写不满就换类型，不要硬撑字数 |
+| 四维评分 | 情绪势能 / 差异化 / 受众基数 / 时效窗口，各 0-5 分 |
+
+**评分的及格线**（教程标准）：
+- 及格 = 情绪势能 ≥3 **或** 受众基数 ≥3
+- 优秀 = 及格 **且** 差异化 ≥3
+
+### 标题
+
+**标题不在本步骤写。** 本步骤只产出一个「工作标题」（能概括选题角度即可，不要求公式、不要求钩子）。
+选题落库后，标题由独立的第二步按 10 条公式单独生成（`build_title_prompt`），
+避免单条指令规则过载导致公式被无视。`titles` 数组本步骤留空 `[]`。
 
 ## 输出格式
 
@@ -622,6 +1230,7 @@ def build_analysis_prompt(material, directions, brief=None):
     "platform": "原样带回上方「平台」",
     "url": "原样带回上方「原文」，没有就空串",
     "title": "原样带回上方「标题」",
+    "material_kind": "第〇步判定的结果：fact（事实类）或 empathy（共情类），只填一个",
     "facts": ["事实1", "事实2"],
     "missing": ["缺口1"],
     "themes": ["命题1", "命题2"]
@@ -629,26 +1238,24 @@ def build_analysis_prompt(material, directions, brief=None):
   "topics": [
     {{
       "title": "首选标题（从下面 5 个里挑最符合公式结构的那条）",
-      "viewpoint": "作者观点：一句判断句主张，必须能被反驳、指向动作或立场",
+      "reader_who": "读者是谁：用「他正处在什么处境」定，要能让某一类人说「这说的就是我」；不要只写领域（如「关心教育的人」）",
+      "author_role": "作者站在哪个位置说话：跟着读者处境走，让人觉得「他和我在一边」；不要站到「懂得多」的位置往下讲",
+      "viewpoint": "这篇真正想说的那句话：判断式给主张、故事式给人物领悟、共鸣式给共同感受、格言式给硬断语；不要写成「我要写什么」的内容说明",
       "angle": "切入角度：从谁的视角或哪个场景进入",
-      "titles": [
-        {{"title": "候选1", "formula": "03", "formula_name": "熟悉事+意外结果"}},
-        {{"title": "候选2", "formula": "07", "formula_name": "普通人+不寻常结果+过程"}},
-        {{"title": "候选3", "formula": "06", "formula_name": "熟悉物+没想过的问题"}},
-        {{"title": "候选4", "formula": "10", "formula_name": "一句干脆的判断"}},
-        {{"title": "候选5", "formula": "05", "formula_name": "羡慕状态+共同点"}}
-      ],
+      "titles": [],
       "public_theme": "这条触达的公共命题",
       "direction": "共情",
-      "structure_type": "story",
+      "structure_type": "{' / '.join(STRUCTURES)}（六选一，只填代码）",
+      "article_form": "{' / '.join(ARTICLE_FORMS)}（九选一，只填名称）",
+      "form_reason": "为什么选这个类型：一句话说清素材的什么特征支持它",
       "reader_why_click": "读者内心独白",
       "reader_what_get": "读完理解了什么",
       "reader_why_share": "转发时他会说什么",
       "digest": "摘要，能独立成立",
       "outline": [
-        {{"heading": "开头", "words": 250, "gist": "..."}}
+        {{"heading": "这一节的实内容（大白话短语，如「汤洪波：第三次敲天宫的门」，不要写「开头/落点/例1/第一」这类占位）", "words": 250, "gist": "..."}}
       ],
-      "word_count": 1800,
+      "word_count": "（整数，必须落在所选类型的篇幅区间内，不要照抄别的选题的值）",
       "scores": {{
         "emotion": 4,
         "difference": 3,
@@ -735,6 +1342,7 @@ def _normalize_titles(raw):
             continue
         probs = title_lint(title)
         out.append({
+            **(x if isinstance(x, dict) else {}),
             "title": title,
             "formula": formula,
             "formula_name": fname,
@@ -745,90 +1353,96 @@ def _normalize_titles(raw):
     return out
 
 
+_WB_DB = None
+
+
+def _sync_insp(conn, job_id, topic_ids, status):
+    """把选题结果回写到发起它的灵感上（2026-11-21）。
+
+    实现只有一份，在 workbench-db.py 的 sync_inspiration() —— 这里 runpy
+    加载后直接调，不复制一份逻辑。两份规则各写一遍必然慢慢跑偏，
+    这个仓库已经因为「两处各写一份」出过来源丢失的 bug。
+
+    惰性加载：save_topics 是模块级函数，而 db 在 main() 里才 runpy，
+    所以第一次调用时才加载，之后缓存。
+    """
+    global _WB_DB
+    if _WB_DB is None:
+        _WB_DB = runpy.run_path(os.path.join(HERE, "workbench-db.py"))
+    return _WB_DB["sync_inspiration"](conn, job_id, topic_ids=topic_ids, status=status)
+
+
 def save_topics(conn, material, data, job_id=None):
     """把 Agent 返回的结构写进 topics 表。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     mat = data.get("material", {})
     saved = []
 
-    for t in data.get("topics", []):
-        scores = t.get("scores", {})
-        cur = conn.execute(
-            """INSERT INTO topics
-               (job_id, source_key, title, track, skill, persona, kind,
-                angle, hook, payoff, titles_json, best_title, digests_json,
-                outline_json, word_count, needs_material, status, created_at,
-                source_type, material_facts, material_missing, public_theme,
-                topic_role, reader_why_click, reader_what_get, reader_why_share,
-                score_emotion, score_difference, score_audience, score_window,
-                structure_type, source_url, source_platform, viewpoint)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                job_id,
-                material.get("source_key", ""),
-                t.get("title", ""),
-                material.get("track", ""),
-                "topic-pipeline",
-                # persona：用什么身份说话。优先取观点里隐含的立场，退回落到「普通人」
-                t.get("persona", "") or "一个普通人",
-                "hot",
-                # angle：切入角度。以前和 hook 填同一个值（注释写「暂用」），
-                # 等于角度从来没有被真正设计过。现在独立。
-                t.get("angle", ""),
-                # hook：读者为什么点（读者的内心独白，不是作者的立场）
-                t.get("reader_why_click", ""),
-                t.get("reader_what_get", ""),    # payoff
-                # 标题候选：**过一道机器校验再存**（2026-11-18 加）。
-                #
-                # 为什么不能直接存 Agent 给的东西：实测发现 Agent 会无视指令里
-                # 的 10 条公式表，继续按老习惯输出 3 个 style='反差/对比/原话' 的标题
-                # （#152-154 就是这样，formula 全是 None）。
-                # 提示词约束不住的东西，必须用代码兜底 —— 否则「改了指令但没生效」
-                # 会反复出现，而每次都要人肉去数据库里查才发现。
-                json.dumps(_normalize_titles(t.get("titles", [])), ensure_ascii=False),
-                t.get("title", ""),
-                json.dumps([t.get("digest", "")], ensure_ascii=False),
-                json.dumps(t.get("outline", []), ensure_ascii=False),
-                t.get("word_count", 1800),
-                1,
-                "candidate",
-                now,
-                material.get("source_type", "hot"),
-                json.dumps(mat.get("facts", []), ensure_ascii=False),
-                json.dumps(mat.get("missing", []), ensure_ascii=False),
-                t.get("public_theme", ""),
-                t.get("direction", ""),
-                t.get("reader_why_click", ""),
-                t.get("reader_what_get", ""),
-                t.get("reader_why_share", ""),
-                scores.get("emotion", 0),
-                scores.get("difference", 0),
-                scores.get("audience", 0),
-                scores.get("window", 0),
-                t.get("structure_type", "") or DIRECTION_STRUCTURE.get(t.get("direction", ""), ""),
-                material.get("source_url", "") or "",
-                material.get("platform", "") or "",
-                # 作者观点：选题的核心。写文章时它就是全文的主论点。
-                t.get("viewpoint", "") or "",
-            ))
-        saved.append(cur.lastrowid)
+    # 2026-11-25 修：--save 不带 --job 时，job 状态永远不关闭、topics.job_id 为 NULL。
+    # 这里用 material.source_key 反查 topic_jobs.source_key，自动关联到发起它的 job。
+    # 这样子代理即使漏传 --job，也能正确关闭 job、关联 topics。
+    if job_id is None:
+        sk = (mat.get("source_key") or material.get("source_key") or "").strip()
+        if sk:
+            row = conn.execute(
+                "SELECT id FROM topic_jobs WHERE source_key=? AND status IN ('pending','running') ORDER BY id DESC LIMIT 1",
+                (sk,)).fetchone()
+            if row:
+                job_id = row[0]
+        # 兜底：老 job 的 source_key 可能为空，但 preset_json 里有 benchArticleId。
+        # 用 source_key 反推出的 bench id 再去 preset 里找一次。
+        if job_id is None and sk.startswith("bench:"):
+            try:
+                bid = int(sk.split(":", 1)[1])
+            except ValueError:
+                bid = None
+            if bid is not None:
+                for jr in conn.execute(
+                        "SELECT id, preset_json FROM topic_jobs "
+                        "WHERE status IN ('pending','running') AND preset_json LIKE ? "
+                        "ORDER BY id DESC", (f'%"benchArticleId": {bid}%',)):
+                    try:
+                        pj = json.loads((jr[1] if not isinstance(jr, dict) else jr["preset_json"]) or "{}")
+                    except Exception:
+                        pj = {}
+                    if pj.get("benchArticleId") == bid:
+                        job_id = jr[0] if not isinstance(jr, dict) else jr["id"]
+                        break
 
-    conn.commit()
+    # kind 不能再硬编码成 "hot"（2026-11-21 修）：
+    # 灵感笔记 / 对标二创的选题本来就不是热点素材，一律标 hot 会让下游
+    # 无法区分「作者自己的念头」和「外部热点」——写作时该不该找原文、
+    # 审稿时按什么标准查事实，全都依赖这个字段。
+    kind = material.get("kind") or "hot"
+    source_type = material.get("source_type") or "hot"
 
-    # 回写队列状态：写完选题才算这条素材加工完了。
-    # 不回写的话 job 永远停在 pending，下次还会被重新加工一遍。
-    if job_id:
-        try:
-            st = "done" if saved else "failed"
-            note = f"产出 {len(saved)} 个选题" if saved else "没有合格选题"
-            conn.execute(
-                "UPDATE topic_jobs SET status=?, note=?, updated_at=? WHERE id=?",
-                (st, note, now, job_id))
-            conn.commit()
-        except Exception:
-            # 回写失败不影响选题本身已落库
-            pass
+    context = {**mat, **material, "skill": "topic-pipeline"}
+    with conn:
+        for topic in data.get("topics", []):
+            plan = {"persona": "一个普通人", "kind": kind, "needs_material": True, **topic}
+            if "wordCount" not in plan and "word_count" not in plan:
+                plan["word_count"] = 1800
+            plan["titles"] = _normalize_titles(plan.get("titles"))
+            # 灵感：作者的观点就是立场。Agent 若没另给 viewpoint，
+            # 用灵感原文兜底，保证「观点」一路传到写作与审稿。
+            if kind == "inspiration" and not (plan.get("viewpoint") or "").strip():
+                plan["viewpoint"] = (material.get("body") or "").strip()[:200]
+            # source_type 走 plan 优先、material 兜底（insert_plan 已实现），
+            # 这里显式写一份，避免 Agent 漏填时退回空值。
+            plan.setdefault("source_type", source_type)
 
+            # reader_who / author_role **不做兜底**（2026-11-27 定）：
+            # 这两个字段要「围绕主题」想清楚，只有生成那一刻的 Agent 能写，
+            # 落库关口补不出贴合主题的值。Agent 不填就留空，选题库界面会标出来。
+            saved.append(insert_plan(conn, plan, context, job_id, now))
+        if job_id:
+            conn.execute("UPDATE topic_jobs SET status=?, note=?, updated_at=? WHERE id=?",
+                         ("done" if saved else "failed", f"产出 {len(saved)} 个选题", now, job_id))
+            # 回写发起它的灵感（2026-11-21）：这条路径直接写 topics 表，
+            # 不走 workbench-db 的 save-plans，所以必须在这里单独调一次，
+            # 否则从灵感入口生成的选题永远不会把卡片从「分析中」翻成「已转选题」。
+            _sync_insp(conn, job_id, saved if saved else None,
+                       "done" if saved else "inbox")
     return saved
 
 
@@ -936,13 +1550,18 @@ def main():
     ap.add_argument("--tracks", default="",
                     help="订阅赛道，顿号或逗号分隔（每日自动分析用）：只在这些赛道里挑素材")
     ap.add_argument("--count", type=int, default=10, help="每日取几条素材")
-    ap.add_argument("--per", type=int, default=2,
-                    help="每条素材出几个选题（1-6）。自动批量固定 2，手工按用户填的数")
+    ap.add_argument("--per", type=int, default=None,
+                    help=f"每条素材出几个选题（1-{MAX_TOPICS_PER_MATERIAL}）。不传则用弹窗里填的数量，"
+                         "都没有时按 2（自动批量固定 2）")
     ap.add_argument("--angle", default="", help="用户填的角度倾向（进指令，硬约束）")
     ap.add_argument("--exclude", default="", help="用户填的排除项（进指令，硬约束）")
     ap.add_argument("--viewpoint", default="", help="用户填的个人观点（进指令，硬约束）")
     ap.add_argument("--save", action="store_true", help="把 Agent 结果落库")
     ap.add_argument("--json", default=None, help="Agent 返回的 JSON 文件")
+    ap.add_argument("--gen-titles", type=int, default=None, metavar="TOPIC_ID",
+                    help="给指定选题生成「按公式写标题」的独立指令（标题拆分步骤）")
+    ap.add_argument("--save-titles", action="store_true",
+                    help="把标题步骤的产出（--json）写回对应选题")
     args = ap.parse_args()
 
     # 用户在界面填的三项要求。有值就写进指令当硬约束，没值就整段不出。
@@ -952,8 +1571,57 @@ def main():
         "viewpoint": (args.viewpoint or "").strip(),
     }
 
-    conn = sqlite3.connect(DB)
-    conn.row_factory = sqlite3.Row
+    db = runpy.run_path(os.path.join(HERE, "workbench-db.py"))
+    conn = db["connect"]()
+    db["ensure_schema"](conn)
+
+    # 模式 T1：给指定选题生成标题指令（标题拆分步骤的入口）
+    if args.gen_titles is not None:
+        row = conn.execute("SELECT * FROM topics WHERE id=?", (args.gen_titles,)).fetchone()
+        if not row:
+            print(f"  ❌ 选题 #{args.gen_titles} 不存在")
+            conn.close()
+            return 1
+        prompt = build_title_prompt(dict(row))
+        outdir = os.path.join(WORKSPACE, "_tmp", "title-prompts")
+        os.makedirs(outdir, exist_ok=True)
+        p = os.path.join(outdir, f"topic-{args.gen_titles}.md")
+        io.open(p, "w", encoding="utf-8").write(prompt)
+        print(f"  选题 #{args.gen_titles}：{row['title'][:40]}")
+        print(f"  ✅ 标题指令 → {p}")
+        print(f"     交给 Agent 执行，产出的 JSON 用 --save-titles --json <文件> 落库")
+        conn.close()
+        return 0
+
+    # 模式 T2：标题步骤落库（按 topic_id 更新 titles_json 和 best_title）
+    if args.save_titles and args.json:
+        if not os.path.isfile(args.json):
+            print(f"  ❌ 找不到 {args.json}")
+            conn.close()
+            return 1
+        data = json.loads(io.open(args.json, encoding="utf-8").read())
+        tid = data.get("topic_id")
+        if not tid:
+            print("  ❌ JSON 里没有 topic_id，无法定位选题")
+            conn.close()
+            return 1
+        row = conn.execute("SELECT id FROM topics WHERE id=?", (tid,)).fetchone()
+        if not row:
+            print(f"  ❌ 选题 #{tid} 不存在")
+            conn.close()
+            return 1
+        titles = _normalize_titles(data.get("titles") or [])
+        best = (data.get("best_title") or "").strip()
+        if not best and titles:
+            best = titles[0]["title"]
+        with conn:
+            conn.execute("UPDATE topics SET titles_json=?, best_title=?, updated_at=? WHERE id=?",
+                         (json.dumps(titles, ensure_ascii=False), best,
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tid))
+        ok = sum(1 for t in titles if t.get("ok"))
+        print(f"  ✅ 选题 #{tid}：写入 {len(titles)} 条标题（体检通过 {ok} 条），best_title={best[:34]}")
+        conn.close()
+        return 0
 
     # 模式 0：落库（Agent 跑完返回 JSON，这里写进 topics 表）
     if args.save and args.json:
@@ -975,13 +1643,82 @@ def main():
         src_url = (jm.get("url") or "").strip()
         src_title = (jm.get("title") or "").strip()
 
+        # 落库也要认 preset_json（2026-11-21 加）。
+        # 否则灵感选题会被当成热点素材存下来：kind=hot、source_type=hot、
+        # viewpoint 为空 —— 作者的观点在最后一步丢掉了。
+        save_preset = {}
+        if args.job:
+            jr = conn.execute("SELECT preset_json FROM topic_jobs WHERE id=?",
+                              (args.job,)).fetchone()
+            try:
+                save_preset = json.loads((jr["preset_json"] if jr else "") or "{}") or {}
+            except Exception:
+                save_preset = {}
+        pkind = save_preset.get("kind") or ""
+        insp_body = (save_preset.get("text") or "").strip()
+
+        # 灵感/二创：Agent 常把 url 留空（指令里「链接」写的是参考素材的，
+        # 不是灵感本身的），这里从 preset.source 兜底，否则 source_url 永远空。
+        if not src_url:
+            _ps = save_preset.get("source") or {}
+            if isinstance(_ps, dict):
+                src_url = (_ps.get("url") or "").strip()
+            if not src_title and isinstance(_ps, dict):
+                src_title = (_ps.get("title") or "").strip()
+        if not src_platform and pkind == "inspiration":
+            src_platform = "灵感笔记"
+        elif not src_platform and pkind == "remix":
+            src_platform = "对标二创"
+
+        # 灵感 / 二创的来源 key 用固定前缀，与 workbench-db 的 save-plans 口径一致。
+        # 二创（remix）的 source_key **无条件**用 preset 的 benchArticleId（数据库真值），
+        # 不信任 Agent 带回的值——实测 Agent 会把 source_key 抄错（#378/#379 把
+        # bench:50 写成 bench:45），导致溯源标记错位。灵感同理，用 inspirationId。
+        if pkind == "inspiration" and save_preset.get("inspirationId"):
+            src_key = "insp:%s" % save_preset["inspirationId"]
+        elif pkind == "remix" and save_preset.get("benchArticleId"):
+            src_key = "bench:%s" % save_preset["benchArticleId"]
+        elif not src_key or src_key == "agent":
+            src_key = src_key or "agent"
+
+        # ── 赛道硬校验（2026-12-02 加）────────────────────────────────
+        # 赛道决定写作技能/风格路由和配图账号归属，判错一次后面全歪。
+        # 所以这里**不接受空值、也不接受清单外的名字**，直接拒绝落库。
+        # 为什么必须硬拦、不能只靠提示词：
+        # 实测 2026-12-02 当天 20 个选题里 18 个是「文化与生活」——
+        # 因为旧代码把猜不准时的兜底值当成事实喂给了 Agent，Agent 照抄。
+        # 提示词讲得再清楚，也没有「写库前校验一次」可靠。
+        _track = (args.track or ""
+                  or (jm.get("track") or "").strip()
+                  or (guess_track(src_title) if src_title else "")).strip()
+        if _track not in VALID_TRACKS:
+            print("  ❌ 赛道不合法，拒绝落库：" + repr(_track))
+            print("     合法值（15 个，逐字照抄）：" + "、".join(VALID_TRACKS))
+            if not _track:
+                print("     这次是空的 —— 说明素材没匹配到关键词，"
+                      "你必须按内容自己判一个，用 --track 传进来。")
+            else:
+                print("     这个值不在清单里。别自造赛道名，也别用「综合」。")
+            print("     判据：看这篇讲的核心对象是谁，不是看它在哪个榜单。")
+            sys.exit(2)
+
         material = {
             "source_key": src_key or "agent",
             "platform": src_platform,
             "url": src_url,
             "title": src_title,
-            "track": args.track or "",
-            "source_type": "manual" if args.material else "hot",
+            # 赛道必须在这里补出来（2026-11-21 修）。
+            # 原来只写 args.track or ""，而批量落库时根本不传 --track，
+            # 于是所有选题的 track 都是空串；pick-daily 按 track=? 查，
+            # 一条都查不到，整条「自动创作」链路静默空转 —— 素材天天抓、
+            # 选题天天生成，就是一篇也选不上。这是最难发现的一类错：
+            # 每一步都报成功，只有最后一步没东西。
+            "track": _track,
+            "source_type": ("inspiration" if pkind == "inspiration"
+                            else "remix" if pkind == "remix"
+                            else "manual" if args.material else "hot"),
+            "kind": pkind or "hot",
+            "body": insp_body,
         }
         if src_key and src_key != "agent":
             print(f"  来源：{src_platform or '?'} · {src_key}"
@@ -1019,13 +1756,14 @@ def main():
             else:
                 print(f"  ❌ {date} 没有可用素材")
             return 1
-        print(f"  {date} 选出 {len(mats)} 条素材（各出 2 个方向不同的选题）")
+        print(f"  {date} 选出 {len(mats)} 条素材（各出 2 个选题，方向由 Agent 自选）")
         if sub_tracks:
             print(f"  已按订阅赛道筛选：{'、'.join(sub_tracks)}")
         outdir = os.path.join(WORKSPACE, "_tmp", "topic-prompts")
         os.makedirs(outdir, exist_ok=True)
         for i, m in enumerate(mats, 1):
-            pair = DIRECTION_PAIRS[(i - 1) % len(DIRECTION_PAIRS)]
+            # 方向不再机器轮换：Agent 会根据每条素材自选（build_analysis_prompt
+            # 里列全 DIRECTIONS 的方向）。这里只传「出 2 个选题」，方向由 Agent 决定。
             material = {
                 "title": m.get("title", ""),
                 "platform": m.get("platform", ""),
@@ -1035,10 +1773,10 @@ def main():
                 "source_key": f"{m.get('platform')}@{date}#{m.get('rank')}",
                 "source_type": "hot",
             }
-            prompt = build_analysis_prompt(material, pair)
+            prompt = build_analysis_prompt(material, ["", ""], conn=conn)
             p = os.path.join(outdir, f"material-{i:02d}.md")
             io.open(p, "w", encoding="utf-8").write(prompt)
-            print(f"    {i:>2}. [{pair[0]}/{pair[1]}] {m.get('title', '')[:44]}")
+            print(f"    {i:>2}. {m.get('title', '')[:44]}")
         print()
         print(f"  ✅ {len(mats)} 份加工指令已写到 {outdir}")
         print(f"     交给 Agent 逐份执行，产出的 JSON 用 --save --json <文件> 落库")
@@ -1053,11 +1791,70 @@ def main():
             print(f"  ❌ job #{args.job} 不存在")
             conn.close()
             return 1
-        material = {
-            "title": r["title"], "platform": r["platform"] or "",
-            "url": r["url"] or "", "track": r["track"] or "",
-            "source_key": r["source_key"] or "", "source_type": "hot",
-        }
+        # 读 preset_json（2026-11-21 修）：
+        # 弹窗里填的数量/角度/排除项/观点、以及灵感原文和关联爆文，
+        # 全都只存在这一栏里。以前这里只取 title/platform/url/track，
+        # preset_json 存进去就再没人读过 —— 用户填的所有参数等于白填。
+        preset = {}
+        try:
+            preset = json.loads(r["preset_json"] or "{}") or {}
+        except Exception:
+            preset = {}
+
+        # 弹窗填的三项要求优先于命令行（命令行留给脚本调用方）
+        for k in ("angle", "exclude", "viewpoint"):
+            v = (preset.get(k) or "").strip()
+            if v:
+                BRIEF[k] = v
+
+        pkind = preset.get("kind") or ""
+
+        if pkind == "inspiration":
+            material, _ = load_inspiration_material(conn, preset)
+            if material is None:
+                print(f"  ❌ job #{args.job} 是灵感任务，但找不到灵感 #{preset.get('inspirationId')}")
+                conn.close()
+                return 1
+            # 灵感：观点默认就是灵感原文。用户没改就整段带进指令当硬约束。
+            if not BRIEF["viewpoint"]:
+                BRIEF["viewpoint"] = (material.get("body") or "").strip()
+            # 弹窗里选了赛道就以它为准，否则留空交给 guess_track
+            if r["track"]:
+                material["track"] = r["track"]
+            if args.per is None and preset.get("count"):
+                args.per = max(1, min(MAX_TOPICS_PER_MATERIAL, int(preset["count"])))
+        elif pkind == "remix":
+            bid = preset.get("benchArticleId")
+            b = conn.execute("SELECT * FROM bench_articles WHERE id=?", (bid,)).fetchone() if bid else None
+            if b is None:
+                print(f"  ❌ job #{args.job} 是对标二创任务，但找不到对标文章 #{bid}")
+                conn.close()
+                return 1
+            body = (b["body_md"] or "").strip()
+            material = {
+                "title": (b["title"] or "")[:40],
+                "body": body,
+                "platform": "对标二创",
+                "url": b["url"] or "",
+                "track": r["track"] or "",
+                "desc": body,
+                "source_key": "bench:%s" % bid,
+                "source_type": "remix",
+                "kind": "remix",
+                "ref_title": b["title"] or "",
+                "ref_url": b["url"] or "",
+                "ref_facts": [],
+            }
+            if args.per is None and preset.get("count"):
+                args.per = max(1, min(MAX_TOPICS_PER_MATERIAL, int(preset["count"])))
+        else:
+            material = {
+                "title": r["title"], "platform": r["platform"] or "",
+                "url": r["url"] or "", "track": r["track"] or "",
+                "source_key": r["source_key"] or "", "source_type": "hot",
+            }
+            if args.per is None and preset.get("count"):
+                args.per = max(1, min(MAX_TOPICS_PER_MATERIAL, int(preset["count"])))
     elif args.material:
         material = {
             "title": args.material, "platform": args.platform,
@@ -1070,15 +1867,19 @@ def main():
         conn.close()
         return 1
 
-    # 手工入口：方向数量按用户填的 --per（1-6），不是固定 2 个。
-    pair = pick_directions(args.per, seed=0)
-    prompt = build_analysis_prompt(material, pair, brief=BRIEF)
+    # 手工入口：选题数量按用户填的 --per（1 到 MAX_TOPICS_PER_MATERIAL），不是固定 2 个。
+    # --per 没传且弹窗也没填数量时兜底 2（与旧行为一致）。
+    # 方向不再机器轮换（pick_directions 已弃用）：传「空占位列表」让函数知道
+    # 出几个，具体方向由 Agent 在 build_analysis_prompt 里根据素材自选。
+    if args.per is None:
+        args.per = 2
+    prompt = build_analysis_prompt(material, [""] * args.per, brief=BRIEF, conn=conn)
     outdir = os.path.join(WORKSPACE, "_tmp", "topic-prompts")
     os.makedirs(outdir, exist_ok=True)
     p = os.path.join(outdir, "single.md")
     io.open(p, "w", encoding="utf-8").write(prompt)
     print(f"  素材：{material['title']}")
-    print(f"  方向（{len(pair)} 个）：{' / '.join(pair)}")
+    print(f"  出 {args.per} 个选题（方向由 Agent 根据素材自选）")
     if any(BRIEF.values()):
         _b = [k for k, v in BRIEF.items() if v]
         print(f"  用户要求：{', '.join(_b)}")

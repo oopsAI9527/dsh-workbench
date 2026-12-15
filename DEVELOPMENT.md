@@ -36,7 +36,7 @@ topic_jobs（待分析队列）── 触发 ──▶ Agent 跑选题 skill（�
    │                                    │  点【选为写作】
    ▼                                    ▼
 drafts（创作库）── 触发 ──▶ Agent 按 skill 阶段推进
-   queued → draft → polished → reviewed → formatted → illustrated → draftbox → published
+   queued → draft → polished → reviewed → formatted → illustrated → draftbox
             写稿     打磨       审稿        排版        配图        入草稿箱     群发
              │        │          │           │           │
              ▼        ▼          ▼           ▼           ▼
@@ -64,7 +64,7 @@ drafts（创作库）── 触发 ──▶ Agent 按 skill 阶段推进
 |---|---|---|
 | **client 半** | `lib/client.template.js` → 生成 `lib/client.js` | 界面：五个标签页、弹窗、抽屉、全文阅读。注册 `main` + `sidebar.panellist` 槽位 |
 | **node 半** | `lib/index.js` | **带鉴权的 HTTP 路由**（`ctx.connection.fetch.register`）。界面与磁盘之间的桥 |
-| **数据层** | `tools/workbench-db.py` | SQLite（10 张业务表）。Agent 直接调，node 半通过 `execFile` 调。4 张公众号 + 4 张生图 + 1 张文字风格库 + 1 张设置表 + 1 张文字风格库 |
+| **数据层** | `tools/workbench-db.py` | SQLite（14 张业务表）。Agent 直接调，node 半通过 `execFile` 调。4 张公众号 + 4 张生图 + 1 张文字风格库 + 1 张设置表 + 1 张文字风格库 |
 
 **为什么 SQLite 访问要绕一层 Python**：给 Electron 编译 `better-sqlite3` 会有 ABI 问题；
 Python 标准库 `sqlite3` 零依赖。代价是每次调用 ~100ms（桌面工具可接受）。
@@ -77,7 +77,7 @@ Python 标准库 `sqlite3` 零依赖。代价是每次调用 ~100ms（桌面工�
 |---|---|---|
 | `topic_jobs` | 待分析队列 | `pending → running → done / failed` |
 | `topics` | 选题库（**一行 = 一个选题方案**） | `candidate → selected → writing → done / dropped` |
-| `drafts` | 创作库 | `queued → draft → polished → reviewed → formatted → illustrated → draftbox → published` |
+| `drafts` | 创作库 | `queued → draft → polished → reviewed → formatted → illustrated → draftbox` |
 | `publishes` | 发布动作记录 | `method: draft/published`；`status: pending/uploaded/published/failed` |
 | `image_jobs` | 生图任务队列 | `queued → running → done / failed` |
 | `image_assets` | 生成物（**一行 = 一张图**） | `arm: text/ref`；`rel_path` 供界面走资源路由 |
@@ -85,6 +85,10 @@ Python 标准库 `sqlite3` 零依赖。代价是每次调用 ~100ms（桌面工�
 | `image_series` | 漫画流（**一次创作 = 一组分镜**） | `draft → queued → running → done / failed`；分镜是 `image_jobs` 里带 `series_id` 的行 |
 | `settings` | **界面可配置项**（密钥 / 行为开关，一行一个 key） | `key` 主键；`kind: secret/bool/number/text`；密钥只回打码值 |
 | `writing_styles` | **文字风格库**（一行 = 一种语气） | `status: active/archived`；`kind: personal/system/sub`；指标存 `metrics_json`（区间，可机器验收） |
+| `inspirations` | **灵感笔记**（自己随手记的念头，不是外部素材） | 与 `topic_jobs` 的区别：热点要分析，灵感先攒着，什么时候转选题由人定 |
+| `bench_accounts` | **对标账号**（把同赛道的号当基准） | 按赛道归组；`disabled` 标记停用 |
+| `bench_articles` | 对标账号的文章（采回来的爆款原文 + 互动数） | `account_id` 关联；`public_time` 排序 |
+| `run_logs` | **执行台账**（定时任务 / Agent 留痕） | 界面据此查「今天跑了什么」 |
 
 > **`writing_styles` 为什么是独立表**：`drafts.skill` 指的是**写作技能**
 > （aws / 卡兹克 / 娱乐套件，决定走哪套硬规则），而「风格」是**同一技能下的语气变体**
@@ -115,7 +119,7 @@ Python 标准库 `sqlite3` 零依赖。代价是每次调用 ~100ms（桌面工�
 > 拆成固定列必然大量 NULL。区间（`[18,24]`）而不是单值，是因为风格是范围不是点。
 
 `drafts` 表加了 4 个创作配置列（**加列不加表**，
-`check-docs.py` 断言的是「10 张业务表」，加表会破闸门）：
+`check-docs.py` 断言的是「14 张业务表」，加表会破闸门）：
 
 | 列 | 内容 |
 |---|---|
@@ -487,7 +491,7 @@ python tools/check-all.py drafts/<slug> --stage=layout   # 配图前
 
 ```bash
 python tools/topic-pipeline.py --date 2026-11-12   # 从当天素材生成选题（四步流程）
-python tools/pack.py                               # 打包 → dist/dsh-workbench-<版本>.zip
+python tools/pack.py                               # 打包 → dist/<包名>-<版本>.zip
 ```
 
 **数据层与 node 半之间走 JSON**：`api --payload <base64>`，请求 `{"op": "..."}`，
@@ -495,7 +499,7 @@ python tools/pack.py                               # 打包 → dist/dsh-workben
 
 ---
 
-## 四、API 路由（21 条，全部挂在 `/api/workbench/` 下）
+## 四、API 路由（34 条，全部挂在 `/api/workbench/` 下）
 
 | 路由 | 方法 | 作用 |
 |---|---|---|
@@ -513,6 +517,19 @@ python tools/pack.py                               # 打包 → dist/dsh-workben
 | `/api/workbench/xhs` | GET / POST | **小红书爆文**：GET 读 `xhs-hot.snapshot.json`（同样空骨架兜底）；POST 跑 `collect-xhs.py` 抓 25 个分类的单日爆款（约 60 秒） |
 | `/api/workbench/inbox` | POST | **手动投料**：文字 + 截图落盘到 `materials/inbox/`，返回记录供界面投递分析指令 |
 | `/api/workbench/health` | GET | 数据层自检 |
+| `/api/workbench/home` | GET | **首页数据**：一次请求给出「今天该干什么」——状态、账号、带统计的推荐选题、今日成稿、7 天趋势。只读，不改状态 |
+| `/api/workbench/rss` | GET / POST | **资讯雷达**：GET 读 `rss.snapshot.json`（RSS 订阅流，带摘要）；POST 触发一次采集。与 `/materials` 并列但独立 |
+| `/api/workbench/inspirations` | GET / POST | **灵感笔记**：列表 / 新增（可带图，图落 `materials/inbox/`）/ 改 / 删 / 转选题 |
+| `/api/workbench/run-logs` | GET | **执行台账**：定时任务与 Agent 的留痕 |
+| `/api/workbench/typeset` | GET / POST | **排版**：GET `?themes=1` 拿主题清单；POST 按主题 / 配色 / 字号 / 行高 / 圆角把 article.md 渲染成 HTML 预览（写临时文件，不覆盖正式产物）|
+| `/api/workbench/gen-angle` | POST | 生成选题角度 |
+| `/api/workbench/bench-accounts` | GET / POST | **对标账号**：列表 / 新增 / 删除 |
+| `/api/workbench/bench-account-url` | POST | 从主页链接识别公众号并对标 |
+| `/api/workbench/bench-articles` | GET / POST | 对标账号的文章：列表 / 采集 |
+| `/api/workbench/bench-article` | POST | 单篇对标文章的读写 |
+| `/api/workbench/bench-article-list` | POST | 按账号列对标文章 |
+| `/api/workbench/bench-article-url` | POST | 从文章链接抓一篇对标文章 |
+| `/api/workbench/bench-lookup` | POST | 对标账号反查（按赛道 / 平台 / 关键词） |
 | `/api/workbench/image-catalog` | GET | **风格库索引**：369 风格 / 170 图型 / 36 主题色 / 角色，由 `image-gen.py catalog` 归一化，进程内缓存 |
 | `/api/workbench/image-asset` | GET | **读图片二进制**：`from=skill` 读技能安装目录，`from=workspace` 读生成物；**两个根都做越界检查** |
 | `/api/workbench/image-jobs` | GET / POST | 生图任务：GET 列表（连资产与用量一起给）/ POST `action:'preview'` 组词、`action:'enqueue'` 入队 |
@@ -695,7 +712,7 @@ dsh-workbench/
 ├── package.json              dsh.bundle.patch + dsh.client.platform:web；peer 全 optional
 ├── cordis.patch.yml          insert 一条 {id, name}
 ├── lib/
-│   ├── index.js              node 半：21 条带鉴权的 fetch 路由 + mdToHtml 转换器
+│   ├── index.js              node 半：34 条带鉴权的 fetch 路由 + mdToHtml 转换器
 │   ├── client.template.js    client 半源码（**改这个**）
 │   ├── gzh-rank-summary.json 各赛道实力榜的汇总（gzh-compare.py 的输入）
 │   ├── gzh-deep-stats.json   各分类账号分布统计（gzh-deep.py 的输出）
@@ -705,6 +722,7 @@ dsh-workbench/
 │   ├── vd744-index.json      VD744 语料逐条索引（_tmp/vd744-group.py 输出，带 A/B/C/D 安全分级）
 │   ├── vd744-topics.md       VD744 分组清单（人看；A 级可用选题按主题列）
 │   ├── topics.generated.json 当日选题生成结果（gen-topics.py 输出：分数/角度/待查证）
+│   ├── writing-prompt.cjs    生成物（由 gen-catalog.py 从模板生成，给每日任务拼写作指令；**必须入库**）
 │   └── client.js             生成物（**不要手改**，由 tools/build.py 生成；**但必须入库**，见下）
 ├── tools/
 │   ├── build.py              一条命令刷新：抓热榜 → 导出 DB → 生成 client.js → **文档对账**
@@ -752,16 +770,34 @@ dsh-workbench/
 │   ├── init-settings.py      初始化 settings 表 + 从环境变量/aws.env 迁移已有密钥
 │   ├── ws_path.py            工作区解析（DSH_HOME / 工作区根，其他脚本共用；**Node 侧同规则**）
 │   ├── fetch-skills.py       从上游补下载技能（按 skills-manifest.json）
-│   ├── pack.py                打包插件 → dist/dsh-workbench-<版本>.zip
+│   ├── pack.py                打包插件 → dist/<包名>-<版本>.zip
 │   ├── article-images.py     文章配图：按图位切段 → 落 prompts/ → 并发生成 → 回写草稿
 │   ├── check-titles.py       标题体检：按 10 条爆款公式查结构（**只提示不阻断**，退出码恒 0）
 │   ├── migrate-tracks.py     旧赛道名 → 新 15 垂类（按标题重判，--check 只看不写）
 │   ├── pick-daily.py          按赛道订阅筛当日素材，挑出该写哪几条
+│   ├── bench-collect.py      对标账号采集（走 redfox 数据接口）
+│   ├── bench-auto.py         对标账号自动采集：定时抓对标号新文，按赛道入库
+│   ├── gen-rss.py            资讯雷达：RSS 订阅采集（独立于每日热榜）
+│   ├── home-data.py          首页数据（今日该写什么、各库计数）
+│   ├── run-log.py            执行台账：定时任务/Agent 留痕，界面查「今天跑了什么」
+│   ├── writing-prompt.py     打印已建草稿的连续创作指令，供每日任务调用
+│   ├── topic_fields.py       选题保存、草稿配置、自动写作共享的字段约定
+│   ├── check-state.py        状态一致性体检：卡住/孤儿/对不上的记录（--fix 可修）
+│   ├── shrink-image.py       把图片压成预览用的小图（JPEG），输出 dataURL JSON
+│   ├── check-moyu.py         moyu-writer 的机器可判定检查
+│   ├── check-experience.py   查没有素材支撑的「我亲历」第一人称（编造风险）
+│   ├── check_context.py      只读取当前稿件的检查上下文，路径按工作区解析
+│   ├── check-tdz.py          查「先用后声明」（含函数作用域）
+│   ├── test_check_gates.py   隔离 CLI 回归：临时工作区 + 测试库 + 假排版器
+│   ├── clean-cookies.py      DSH cookie 清理：dsh-auth-* 堆积会导致 Web 认证失败
+│   ├── setup-cookie-cleanup.ps1  装一个定时任务，定期跑上面那个清理脚本
 │   └── wb.py                 调 api 的简写助手（Agent 用）
 ├── assets/
 │   ├── shot-hotlist.png        README 2.1 每日热榜截图
+│   ├── shot-radar.png          README 2.1 资讯雷达截图
 │   ├── shot-viral.png          README 2.1 爆文库截图
 │   ├── shot-topics.png         README 2.1 选题库截图
+│   ├── shot-bench.png          README 2.1 对标账号截图
 │   ├── shot-create.png         README 2.1 创作台截图
 │   ├── shot-mine.png           README 2.1 我的创作截图
 │   ├── shot-style.png          README 2.1 风格库截图
@@ -779,7 +815,10 @@ dsh-workbench/
 ├── docs/
 │   ├── 创作质量提升方案.md      写作质量的改进清单与依据
 │   ├── 大小姐方法论·全9讲整理.md 选题与标题方法论的整理稿
-│   └── 大小姐补充·钩子方法论.md  钩子写法的补充笔记
+│   ├── 大小姐补充·钩子方法论.md  钩子写法的补充笔记
+│   ├── RSS订阅采集方案.md      资讯雷达的数据来源与对接方式
+│   ├── RSSHub部署方案.md       RSSHub 部署（扩展体育/娱乐等无 RSS 站点）
+│   └── 选题-写作衔接改造方案.md  选题 → 写作的衔接设计与改造记录
 ├── LICENSE                    MIT（只覆盖插件代码，不含 skills/）
 ├── SKILLS-CREDITS.md          第三方技能来源与许可证清单
 ├── skills-manifest.json       技能清单机器可读版（上游地址 / 许可证 / 无上游标记）

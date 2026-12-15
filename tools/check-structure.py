@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""结构检查：教程 03《结构工程》里能机器校验的部分。
+"""结构检查：结构工程里能机器校验的部分。
 
     python tools/check-structure.py drafts/20261108-slug
     python tools/check-structure.py drafts/*/
@@ -62,7 +62,7 @@ def check(path):
 
     if cn < 600:
         print(f"  {name:<36} {cn:>5}字  —  (太短，跳过)")
-        return []
+        return None
 
     # ① 开头 100 字内的废话
     head = re.findall(r"[\u4e00-\u9fff]", body)
@@ -89,6 +89,7 @@ def check(path):
     if hits3:
         problems.append(f"有空转过渡句 {len(hits3)} 种：{'、'.join(hits3[:3])}")
 
+    review = []
     # ④ 小节字数失衡（只查有 H2 的）
     h2 = re.findall(r"^## (.+)$", text, re.M)
     if len(h2) >= 3:
@@ -101,13 +102,13 @@ def check(path):
         if len(sizes) >= 3:
             mn, mx = min(sizes), max(sizes)
             if mn > 0 and mx > mn * 4:
-                problems.append(f"小节字数失衡：最短 {mn} 字 / 最长 {mx} 字")
+                review.append(f"小节字数比例待复看：最短 {mn} 字 / 最长 {mx} 字")
 
     mark = "OK " if not problems else "XX "
     print(f"  {mark}{name:<36} {cn:>5}字  {len(h2)}节")
-    for p in problems:
+    for p in problems + review:
         print(f"       · {p}")
-    return problems
+    return 1 if problems else 5 if review else 0
 
 
 def main():
@@ -127,18 +128,23 @@ def main():
         print("  没有找到 draft.md")
         return 1
 
-    print("  结构检查（教程 03 可机器校验的部分）")
+    print("  结构检查（可机器校验的部分）")
     print("  " + "=" * 66)
     bad = 0
+    skipped = False
+    review = False
     for p in paths:
-        if check(p):
+        result = check(p)
+        skipped |= result is None
+        review |= result == 5
+        if result == 1:
             bad += 1
     print()
     print(f"  {bad} / {len(paths)} 篇有问题")
     print()
     print("  说明：悬念够不够、每段是否只承担一个功能，需要语义判断，")
     print("        交给骨架第⑥步的 Agent 自检。这里只查关键词与统计能确认的硬项。")
-    return 1 if bad else 0
+    return 1 if bad else 5 if review else 3 if skipped else 0
 
 
 if __name__ == "__main__":

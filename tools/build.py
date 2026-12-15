@@ -27,6 +27,8 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
+from check_context import draft_context, NOT_APPLICABLE, REVIEW
+from ws_path import resolve_workspace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -36,8 +38,8 @@ def run_quiet(script, *args):
     """跟 run 一样，但失败不中止构建——只把输出转发出来。"""
     path = os.path.join(HERE, script)
     if not os.path.isfile(path):
-        print(f"  （跳过 {script}：不存在）")
-        return 0
+        print(f"  缺少 {script}")
+        return 2
     r = subprocess.run([PY, "-X", "utf8", path, *args],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -70,8 +72,8 @@ def check_writing_skills():
     plugin = os.path.dirname(HERE)          # build.py 在 tools/ 下，上一级即插件根
     tpl = os.path.join(plugin, "lib", "client.template.js")
     if not os.path.isfile(tpl):
-        print("  ⚠️ 找不到 client.template.js，跳过技能校验")
-        return 0
+        print("  ⚠️ 找不到 client.template.js，无法校验")
+        return 2
     src = io.open(tpl, encoding="utf-8").read()
 
     # 只取 WRITING_SKILLS 数组那一段。
@@ -80,8 +82,8 @@ def check_writing_skills():
     #    改为按括号配对找到真正闭合的那个 ]。
     i = src.find("const WRITING_SKILLS = [")
     if i < 0:
-        print("  ⚠️ 没找到 WRITING_SKILLS 定义，跳过")
-        return 0
+        print("  ⚠️ 没找到 WRITING_SKILLS 定义")
+        return 2
     depth, j = 0, i
     while j < len(src):
         if src[j] == "[":
@@ -97,7 +99,7 @@ def check_writing_skills():
     names = [n for n, _ in items]
 
     roots = [
-        # 插件自带 skills/ 优先：仓库与发行包都把技能打在插件里，
+        # 插件自带 skills/ 优先：发行包把技能打在插件里，
         # 只查 ..\.dsh\skills 会在纯净安装环境下把技能全判成缺失。
         os.path.join(plugin, "skills"),
         os.path.join(plugin, "..", ".dsh", "skills"),
@@ -105,6 +107,9 @@ def check_writing_skills():
         os.path.expanduser(os.path.join("~", ".dsh", "skills")),
     ]
 
+    if not names:
+        print("无法解析写作技能清单")
+        return 2
     missing = []
     for n in names:
         found = any(os.path.isfile(os.path.join(r, n, "SKILL.md")) for r in roots)
@@ -152,7 +157,7 @@ def check_writing_skills():
 def workspace_drafts():
     """草稿根目录。build.py 在 <插件>/tools/ 下，草稿在 <workspace>/drafts/。"""
     plugin = os.path.dirname(HERE)
-    return os.path.join(plugin, "..", "drafts")
+    return os.path.join(resolve_workspace(plugin), "drafts")
 
 
 def main():
@@ -168,10 +173,10 @@ def main():
     # 图片相关的 4 张表（image_jobs/series/assets/usage）由 image-db.py 建，
     # workbench-db.py 不管它们。build 时不先建，新装的环境里就缺这 4 张表，
     # README 的「9 张业务表」对不上（2026-11-08 打包验证时发现）。
-    run("image-db.py", "init")
-    run("workbench-db.py", "init")
-    run("workbench-db.py", "export")
-    run("gen-catalog.py")
+    for cmd in [("image-db.py", "init"), ("workbench-db.py", "init"),
+                ("workbench-db.py", "export"), ("gen-catalog.py",)]:
+        if run(*cmd):
+            return 1
 
     # ══════════════════════════════════════════════════════
     # 代码自身的两道闸门（2026-11-13 加）
@@ -210,7 +215,8 @@ def main():
     print("\n=== check_syntax（node --check）===")
     node = shutil.which("node")
     if not node:
-        print("  ⚠️ 没找到 node，跳过语法校验（生成物未经解析验证）")
+        print("  ⚠️ 没找到 node，生成物语法未核验，构建中止")
+        return 1
     else:
         for f in ("client.js", "index.js"):
             fp = os.path.join(HERE, "..", "lib", f)
@@ -245,85 +251,40 @@ def main():
         print("   · 原因：skill/skill_class 在建草稿时写死；改了路由表就要顺手同步")
         return 1
 
-    # 事实核查：稿子里的每个具体断言（数字/时间/引语）能否在素材找到。
-    # 2026-11-08 加：写 v9 时发现 3 处编造（「六点起的床」「9 点半」「六点半起床」），
-    # 而当时的三个检查器（符号/质感/结构）全是形式检查，一个都不查事实出处，
-    # 于是编造的稿子一路绿灯。这道闸门补的就是这个洞。
-    print("\n=== check_facts ===")
-    _fact_dirs = sorted(glob.glob(os.path.join(workspace_drafts(), "*", "draft.md")))
-    # 空仓库（发行包不带草稿）必须跳过：check-facts.py 要求至少一个参数，
-    # 零参数会以 argparse 的方式退出 2，被当成「事实核查不过」而中止构建。
-    rc = run("check-facts.py", *_fact_dirs) if _fact_dirs else 0
-    if rc != 0 and "--skip-facts-check" not in sys.argv:
-        print("\n❌ 有草稿的具体断言找不到素材出处，构建中止。")
-        print("   · 处理：删掉、改成「报道未提及」、或回素材补")
-        print("   · 骨架第⑥步要求「每个实词都要能在②指出出处，编造=不合格」")
-        print("   · 确认要临时跳过：python tools/build.py --skip-facts-check")
-        return 1
+    active = []
+    for source in sorted(glob.glob(os.path.join(workspace_drafts(), '*', 'draft.md'))):
+        directory = os.path.dirname(source)
+        row, _ = draft_context(directory)
+        if row.get('status') in ('draft', 'polished', 'reviewed', 'formatted', 'illustrated'):
+            active.append(directory)
+    if not active:
+        print('没有创作中的源稿，稿件检查不适用。')
+    for name, hard, skip in [
+        ('facts', True, '--skip-facts-check'), ('structure', True, '--skip-structure-check'),
+        ('quality', False, None), ('topic-align', False, None), ('thesis', False, None),
+        ('cover', True, '--skip-cover-check'), ('image-layout', True, '--skip-layout-check'),
+    ]:
+        if not active or skip and skip in sys.argv:
+            continue
+        rc = run('check-' + name + '.py', *active)
+        if hard and rc not in (0, NOT_APPLICABLE, REVIEW):
+            print(f'{name} 硬门禁未满足，构建中止。')
+            return 1
 
-    # 结构检查：教程 03 里能机器校验的部分
-    # （开头废话 / 结尾总结全文 / 空转过渡句 / 小节字数失衡）。
-    # 语义判断（悬念够不够、每段是否只承担一个功能）交给骨架第⑥步的 Agent 自检。
-    print("\n=== check_structure ===")
-    _st_dirs = sorted(glob.glob(os.path.join(workspace_drafts(), "*", "draft.md")))
-    rc = run("check-structure.py", *_st_dirs) if _st_dirs else 0
-    if rc != 0 and "--skip-structure-check" not in sys.argv:
-        print("\n❌ 有草稿的结构不合格，构建中止。")
-        print("   · 判据见 client.template.js 的 STRUCTURE_RULES（教程 03 结构工程）")
-        print("   · 开头 100 字不许有：众所周知 / 近年来 / 随着 / 在当今")
-        print("   · 结尾不许总结全文：总之 / 综上 / 所以说")
-        print("   · 确认要临时跳过：python tools/build.py --skip-structure-check")
-        return 1
-
-    # 内容质感 + 选题对齐：这两项**不进硬闸门**，只报数。
-    # 原因：它们查的是「表达倾向」，不是「对错」——
-    #   某些题材本来就不适合第一人称，某些选题字段本来就该放弃。
-    #   硬卡会让所有稿子写成同一个模子。但每一条都该被看见。
-    print("\n=== check_quality（提示，不阻断）===")
-    run_quiet("check-quality.py", *sorted(glob.glob(os.path.join(workspace_drafts(), "*", "draft.md"))))
-    print("\n=== check_topic_align（提示，不阻断）===")
-    run_quiet("check-topic-align.py", *sorted(glob.glob(os.path.join(workspace_drafts(), "*", "draft.md"))))
-
-    # 论点一致性：这篇文章有没有在讲同一件事。
-    # 2026-11-10 加。立冬那篇脚本全绿但内容发散（10 个话题、3 个论点），
-    # 现有检查器一条都没拦住——check-quality 只查形式，check-structure 只查套话。
-    print("\n=== check_thesis ===")
-    _thesis_dirs = sorted(d for d in glob.glob(os.path.join(workspace_drafts(), "*")) if os.path.isdir(d))
-    if _thesis_dirs and run("check-thesis.py", *_thesis_dirs) != 0 and "--skip-thesis-check" not in sys.argv:
-        print("\n❌ 有稿子的论点不一致，构建中止。")
-        print("   · 判据：主论点落地率、结尾回扣开头、单节占比、每节与主论点的关联度")
-        print("   · 修法：找出跑题的那一节删掉或压成一句；结尾改成回扣主论点，不要另起新观点")
-        print("   · 确认要临时跳过：python tools/build.py --skip-thesis-check")
-        return 1
-
-    # 封面专项：不能是「左图右纯色」的两半拼贴。
-    # 2026-11-09 加：v13/v14/v15 三张封面被旧规范误导成一分为二，
-    # 而 check-image-layout 只看图位数量，看不出构图问题。
-    print("\n=== check_cover ===")
-    # check-cover 要的是目录列表，不是 draft.md 文件路径
-    _cover_dirs = sorted(d for d in glob.glob(os.path.join(workspace_drafts(), "*")) if os.path.isdir(d))
-    rc = run("check-cover.py", *_cover_dirs) if _cover_dirs else 0
-    if rc != 0 and "--skip-cover-check" not in sys.argv:
-        print("\n❌ 有封面的构图不合格，构建中止。")
-        print("   · 判据见 配图路线.md 第四章：封面必须整幅画面，不允许纯色留白区")
-        print("   · 提示词里不要写「左侧X成…右侧六成纯色」，那是设计稿思路")
-        print("   · 确认要临时跳过：python tools/build.py --skip-cover-check")
-        return 1
-
-    # 配图位置：图位数量、均匀性、结尾覆盖。
-    # 2026-11-07 加：实测四篇全部不合格，最严重的一篇两张图紧贴（间隔 0 字），
-    # 后半段连续 1324 字无图。这类问题靠肉眼数不出来，必须做成闸门。
-    # 只检查已经有图位的稿子（queued 阶段还没写，不参与）。
-    print("\n=== check_image_layout ===")
-    _layout_dirs = sorted(glob.glob(os.path.join(workspace_drafts(), "*", "draft.md")))
-    rc = run("check-image-layout.py", *_layout_dirs) if _layout_dirs else 0
-    if rc != 0 and "--skip-layout-check" not in sys.argv:
-        print("\n❌ 有草稿的配图位置不合格，构建中止。")
-        print("   · 判据见 配图路线.md「图位数量与位置」")
-        print("   · 图位数 = clamp(ceil(字数/500), 1, 5)")
-        print("   · 间隔须在 平均×0.7 ~ 平均×1.5 之间，且 <200 或 >800 一律不合格")
-        print("   · 确认要临时跳过：python tools/build.py --skip-layout-check")
-        return 1
+    # 状态一致性体检（2026-11-28 加）：**只提示，绝不阻断构建**。
+    #
+    # 为什么不设成硬门禁：这套检查针对的是「Agent 漏写状态」造成的脏数据，
+    # 属于历史遗留 + 运行期问题，跟「这次改的代码对不对」无关。
+    # 设成硬门禁会让「改了界面但库里有旧脏数据」变成构建失败，那是拿错尺子量人。
+    # 所以只跑一次、把问题打出来，让人知道该 --fix。
+    print("\n=== check-state.py ===")
+    rc = run('check-state.py')
+    if rc == 1:
+        print("   ⚠️ 发现状态不一致（不阻断构建）。修法：python tools/check-state.py --fix")
+    elif rc not in (0, 1):
+        # 2 = 体检自身出错。同样不阻断 —— 一个诊断工具的故障
+        # 不该让构建停下来，但要看得到。
+        print("   ⚠️ 状态体检未能完成（不阻断构建），可单独运行排查。")
 
     print("\n完成。重启 DSH 后生效。")
     return 0

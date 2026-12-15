@@ -176,7 +176,7 @@ for name in ("DEVELOPMENT.md", "README.md"):
 # 正则跨行回溯会把说明文字里的 `gzh-fetch.py` / `package.json` 也抓进来，
 # 那是错的；按行切 token 不会。
 # 图标等资源也要能被反向检查认到（media/ 下是 png/svg）
-TREE_EXTS = (".json", ".yml", ".yaml", ".js", ".py", ".md", ".png", ".svg", ".jpg")
+TREE_EXTS = (".json", ".yml", ".yaml", ".js", ".cjs", ".py", ".md", ".png", ".svg", ".jpg", ".ps1")
 _tree_names = []
 for _ln in tree.splitlines():
     _s = _ln.strip()

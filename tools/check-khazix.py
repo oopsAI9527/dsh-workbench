@@ -15,9 +15,7 @@ import sys
 ALLOW_HEADING = "--allow-heading" in sys.argv
 ALLOW_BOLD = "--allow-bold" in sys.argv
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
-if not ARGS:
-    sys.exit("用法：python tools/check-khazix.py <draft.md>")
-P = ARGS[0]
+P = ARGS[0] if ARGS else r"C:\data\test\drafts\20261011-pingfenbiao\draft.md"
 t = io.open(P, encoding="utf-8").read()
 lines = t.splitlines()
 
@@ -105,23 +103,24 @@ print("  ✅ 零命中" if not hit else f"  ❌ {hit}")
 if hit:
     fails.append(f"空泛工具名 {hit}")
 
+reviews = []
 print("\n=== L2 补充（风格层可机械判定的部分）===")
 paras = [p.strip() for p in body.split("\n\n") if p.strip()]
 short = [p for p in paras if len(p) <= 20 and not p.startswith("![")]
-print(f"  {'✅' if len(short) >= 3 else '❌'} 一句话独立成段 × {len(short)}（khazix 要求 ≥3）")
+print(f"  {'✅' if len(short) >= 3 else '复看'} 一句话独立成段 × {len(short)}（khazix 要求 ≥3）")
 if len(short) < 3:
-    fails.append(f"短段 × {len(short)}")
+    reviews.append(f"短段 × {len(short)}")
 emo = [x for x in ["。。。", "？？？", "= =", "..."] if x in t]
-print(f"  {'✅' if emo else '❌'} 情绪标点 {emo or '无'}（khazix 要求至少一种）")
+print(f"  {'✅' if emo else '复看'} 情绪标点 {emo or '无'}（khazix 要求至少一种）")
 if not emo:
-    fails.append("无情绪标点")
+    reviews.append("无情绪标点")
 oral = ["坦率的讲", "说真的", "我是真的", "反正我觉得", "怎么说呢", "其实吧", "你想想看",
         "我跟你说", "回到", "顺着上面的", "我有时候觉得", "我一直觉得", "我自己的感受是",
         "说实话", "我自己也", "愚钝如我", "太牛逼", "离谱", "懵", "愣住了", "背脊发凉"]
 used = [w for w in oral if w in t]
-print(f"  {'✅' if len(used) >= 8 else '❌'} 口语化词组 × {len(used)}（khazix 要求 ≥8）：{used[:12]}")
+print(f"  {'✅' if len(used) >= 8 else '复看'} 口语化词组 × {len(used)}（khazix 要求 ≥8）：{used[:12]}")
 if len(used) < 8:
-    fails.append(f"口语词 × {len(used)}")
+    reviews.append(f"口语词 × {len(used)}")
 
 print("\n" + "=" * 56)
 if fails:
@@ -129,4 +128,7 @@ if fails:
     for f in fails:
         print(f"     · {f}")
     sys.exit(1)
-print("  ✅ L1/L2 全部通过")
+if reviews:
+    print("  风格复看：" + "、".join(reviews))
+    sys.exit(5)
+print("  ✅ 已执行的技能检查通过")

@@ -55,7 +55,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
-WORKSPACE = os.path.dirname(PLUGIN)
+# 走 ws_path 解析（2026-11-28 修）：原来写死 `os.path.dirname(PLUGIN)`，
+# 安装环境下会把工作区算成包的父目录，查错库（同 init-settings.py 那个 bug）。
+sys.path.insert(0, HERE)
+import ws_path as _ws_path  # noqa: E402
+WORKSPACE = _ws_path.ensure_workspace(PLUGIN)
 # 全局一份：规则是「同一风格别连续用三篇」，每篇存一份的话跨篇根本查不了。
 STYLE_LOG = os.path.join(PLUGIN, "style-log.md")
 
@@ -107,6 +111,192 @@ def db_image(payload):
 def image_gen(args, timeout=1800):
     """调 image-gen.py。出图慢，默认给 30 分钟。"""
     return _run_py(IMAGE_GEN, args, timeout=timeout)
+
+
+def draft_id_from_dir(d):
+    """按草稿目录反查草稿 id。查不到返回 None。
+
+    为什么需要：Agent 调 `generate drafts/xxx --style FC-029` 时经常不带
+    `--draft-id`（那条参数标着「用于出图后回写正文」，看着像可选的）。
+    但账号固定角色要靠 draft 才能查到 —— 少了它，角色配置等于白配。
+    这里按目录名反查一次，让「配了角色」在任何调用方式下都生效。
+
+    匹配方式：drafts.path 存的是 `drafts/<目录名>/`，
+    用 basename 比，兼容带不带尾斜杠、带不带 drafts/ 前缀两种写法。
+    """
+    if not d:
+        return None
+    name = os.path.basename(str(d).rstrip("/\\"))
+    if not name:
+        return None
+    try:
+        import sqlite3
+        db = os.path.join(WORKSPACE, "workbench", "workbench.db")
+        if not os.path.isfile(db):
+            return None
+        conn = sqlite3.connect(db, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        # path 可能写成 'drafts/xxx/' 或 'drafts/xxx' 或绝对路径，
+        # 统一用 LIKE 匹配结尾，再在 Python 里精确比 basename 防止误配。
+        rows = conn.execute(
+            "SELECT id, path FROM drafts WHERE path LIKE ?", ("%" + name + "%",)
+        ).fetchall()
+        hit = None
+        for r in rows:
+            p = os.path.basename(str(r["path"] or "").rstrip("/\\"))
+            if p == name:
+                hit = int(r["id"])
+                break
+        conn.close()
+        return hit
+    except Exception:
+        return None
+
+
+def account_character_ref_for_draft(draft_id):
+    """草稿 → 所属公众号账号 → 该账号配置的配图角色 → 角色基准图绝对路径。
+
+    没有就返回 ""（调用方据此退回无角色配图）。
+
+    链路说明（2026-11-28 加，2026-12-01 改）：
+      **首选 drafts.account_slot** —— 建稿时就写好的「这篇发哪个号」。
+      这是唯一可靠的真值：自动创作时由 pick-daily 选定的账号写进来，
+      手动建稿也可以在「我的创作」里指定。
+
+      回退（老草稿没有 account_slot）：按「赛道唯一归属」推断。
+      drafts.track 记赛道不记账号，所以只能问「哪个号订阅了这个赛道」：
+        · 某赛道只有一个开启自动创作的号订阅 → 认定是那个号
+        · 多个号都订阅 / 没有号订阅 → 返回 ""（不猜，免得配错角色）
+
+    为什么宁可返回空也不猜：配错角色的代价是整组图换成别人的角色，
+    比「这次没固定角色」严重得多。
+    """
+    if not draft_id:
+        return ""
+    try:
+        import sqlite3
+        db = os.path.join(WORKSPACE, "workbench", "workbench.db")
+        if not os.path.isfile(db):
+            return ""
+        conn = sqlite3.connect(db, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+
+        row = conn.execute("SELECT track, account_slot FROM drafts WHERE id=?", (draft_id,)).fetchone()
+        track = ((row["track"] if row else "") or "").strip()
+        # ① 首选：草稿自己记的归属账号（没有就往下走回退）
+        try:
+            slot_of_draft = int(row["account_slot"]) if (row and row["account_slot"]) else 0
+        except (TypeError, ValueError):
+            slot_of_draft = 0
+
+        def _char_of_slot(i):
+            """取某槽位的 (账号名, 角色ID)；禁用 / 没配角色就返回 ('', '')。"""
+            cfg = {}
+            for r in conn.execute(
+                    "SELECT key, value FROM settings WHERE key IN (?,?,?)",
+                    ("wechat%dCharacter" % i, "wechat%dDisabled" % i, "wechat%dName" % i)):
+                cfg[r["key"]] = r["value"] or ""
+            if str(cfg.get("wechat%dDisabled" % i) or "").strip() in ("1", "true", "True", "on"):
+                return "", ""
+            return (cfg.get("wechat%dName" % i) or "").strip(), (cfg.get("wechat%dCharacter" % i) or "").strip()
+
+        if slot_of_draft:
+            # 草稿明确记了归属账号：只要它配了角色就直接用，不再跟赛道较劲。
+            # （两个号订同一赛道时，按赛道推断是猜不出来的，这里才是正解）
+            nm, cid = _char_of_slot(slot_of_draft)
+            conn.close()
+            if not (nm and cid):
+                return ""
+            try:
+                import importlib.util as _ilu
+                spec = _ilu.spec_from_file_location("_ig_for_char", IMAGE_GEN)
+                mod = _ilu.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod.character_ref_for_account(nm) or ""
+            except Exception:
+                return ""
+
+        # ② 回退：按赛道的唯一归属推断（老草稿走这里）
+        # 赛道为空就返回空：空串是任何字符串的子串，
+        # 用 `track in tracks` 会让「所有配了角色的账号」全部命中（实测踩过）。
+        # 宁可不配角色，也不能配错角色。
+        if not track:
+            conn.close()
+            return ""
+
+        # 收集「订阅了该赛道、且配了角色」的账号
+        #
+        # 2026-12-01 改两处：
+        #   ① 遍历范围按 settings 里实际存在的槽号算，不写死 1~5
+        #      （账号已改成按需新增，第 6 个号用 range(1,6) 会被漏掉）
+        #   ② **跳过禁用账号**：禁用的号不再做业务，不该参与「这个赛道归谁配图」的
+        #      判断 —— 否则一个已停用的号会抢走角色的归属，导致真正在跑的号配不上图。
+        slots = []
+        for r in conn.execute("SELECT key FROM settings WHERE key LIKE 'wechat%AppId'"):
+            m = re.match(r'^wechat(\d+)AppId$', r["key"] or '')
+            if m:
+                slots.append(int(m.group(1)))
+        slots.sort()
+        owners = []
+        for i in slots:
+            cfg = {}
+            for r in conn.execute(
+                    "SELECT key, value FROM settings WHERE key IN (?,?,?,?)",
+                    ("wechat%dName" % i, "wechat%dTracks" % i,
+                     "wechat%dCharacter" % i, "wechat%dDisabled" % i)):
+                cfg[r["key"]] = r["value"] or ""
+            if str(cfg.get("wechat%dDisabled" % i) or "").strip() in ("1", "true", "True", "on"):
+                continue
+            name = (cfg.get("wechat%dName" % i) or "").strip()
+            tracks = (cfg.get("wechat%dTracks" % i) or "").strip()
+            cid = (cfg.get("wechat%dCharacter" % i) or "").strip()
+            if not (name and cid):
+                continue
+            # 按「、」切分后精确比，不用子串 —— 「职场」是「AI 与职场」的子串，
+            # 子串匹配会让赛道串味。
+            if track in [x.strip() for x in tracks.split("、") if x.strip()]:
+                owners.append((name, cid))
+        conn.close()
+
+        # 只有一个号同时满足「订阅这个赛道 + 配了角色」才认它
+        if len(owners) != 1:
+            return ""
+        name, cid = owners[0]
+    except Exception:
+        return ""
+
+    # 交给 image-gen.py 的解析函数，避免角色库路径逻辑各写一份
+    try:
+        import importlib.util as _ilu
+        spec = _ilu.spec_from_file_location("_ig_for_char", IMAGE_GEN)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.character_ref_for_account(name) or ""
+    except Exception:
+        return ""
+
+
+def cmd_character(d, draft_id=None):
+    """查这篇草稿该用哪个配图角色（2026-12-01 加）。
+
+    为什么要这个命令：创作台点了「配图」之后，指令里原来只有「定画风（你来判断）」，
+    Agent 就自己挑了个风格 —— **账号配的角色形同虚设**（用户实测：配好了角色，
+    出图还是随机风格）。Agent 没法直接读数据库，只能靠这条命令问。
+
+    返回：
+      hasCharacter=true  → 必须用 refPath 那个角色做基准图，styleCode 是角色自带风格
+      hasCharacter=false → 没有固定角色，Agent 按内容自己选画风
+    """
+    ref = account_character_ref_for_draft(draft_id) if draft_id else ""
+    if not ref:
+        return {"ok": True, "hasCharacter": False, "refPath": "",
+                "hint": "这篇没有固定角色，按内容自己选画风"}
+    # 角色名取基准图文件名（<角色ID>.webp）
+    base = os.path.basename(ref)
+    cid = os.path.splitext(base)[0]
+    return {"ok": True, "hasCharacter": True, "refPath": ref,
+            "characterId": cid,
+            "hint": "必须用这个角色做基准图，整篇（封面 + 正文图）共用"}
 
 
 # 目标段长。实测 4 篇 21 个图位，段落天然切出来是 280-470 字，中位数约 400。
@@ -536,6 +726,27 @@ def cmd_generate(d, style_code, draft_id=None, quality=None):
 
     # 3. 逐个入队。**必须带 seriesId + panelIndex** —— run_series 靠这两个字段
     #    找到这一批任务并按镜序输出，漏了就变成「0 镜」，一张都不生成。
+    #
+    # 账号固定角色（2026-11-28 加）：
+    #   草稿所属账号在设置里配了「配图角色」时，把该角色的基准图作为垫图传给
+    #   每个 job（封面 + 正文图**都用**，用户 2026-11-28 定的口径）。
+    #   查不到角色就传空数组 —— 退回原来的无角色配图，不让出图中断。
+    #
+    # 兜底：Agent 调 generate 时常常只传目录、不传 --draft-id。
+    # 那样按 id 查角色必然是空，角色就白配了。所以这里按目录名反查一次。
+    did = draft_id
+    if not did:
+        try:
+            did = draft_id_from_dir(d)
+        except Exception:
+            did = None
+    char_ref = ""
+    try:
+        char_ref = account_character_ref_for_draft(did)
+    except Exception:
+        char_ref = ""
+    asset_refs = [char_ref] if char_ref else []
+
     enq_err = []
     for x in jobs_spec:
         r = db_image({
@@ -546,6 +757,7 @@ def cmd_generate(d, style_code, draft_id=None, quality=None):
             "styleId": style_code,
             "size": RATIO_TO_SIZE.get(x["aspect"], "1280x720"),
             "quality": quality or "",
+            "assetRefPaths": asset_refs,
             "params": {
                 "ratio": x["aspect"],
                 "mode": "article-illustration",
@@ -595,6 +807,10 @@ def main():
     p.add_argument("--append", nargs=3, metavar=("SLUG", "STYLE", "MEDIUM"),
                    help="记一篇：--append 20261117-moyu FI-009 场景实拍（日期从 slug 前 8 位取）")
 
+    p = sub.add_parser("character", help="查这篇草稿该用哪个配图角色")
+    p.add_argument("dir")
+    p.add_argument("--draft-id", default=None)
+
     p = sub.add_parser("generate", help="一条命令把整组图并发跑完（封面 + 正文图）")
     p.add_argument("dir")
     p.add_argument("--style", required=True, help="画风 ID，如 FC-029。整篇共用同一个")
@@ -608,6 +824,11 @@ def main():
         r = cmd_write(a.dir, a.spec)
     elif a.cmd == "check":
         r = cmd_check(a.dir)
+    elif a.cmd == "character":
+        did = a.draft_id
+        if not did:
+            did = draft_id_from_dir(a.dir)
+        r = cmd_character(a.dir, did)
     elif a.cmd == "style-log":
         r = cmd_style_log(a.recent, a.append)
     elif a.cmd == "generate":

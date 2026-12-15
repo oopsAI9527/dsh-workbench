@@ -46,8 +46,8 @@ def scan(path):
 def main():
     INDEX = find_index()
     if not os.path.isfile(INDEX):
-        print(f"  ⚠️  找不到 {INDEX}，跳过")
-        return 0
+        print(f"  ⚠️  找不到 {INDEX}，未核验")
+        return 2
 
     s, hits = scan(INDEX)
     print(f"  文件：lib/index.js（{len(s)} 字符）")

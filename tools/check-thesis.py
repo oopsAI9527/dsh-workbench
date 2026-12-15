@@ -1,43 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""论点一致性检查：这篇文章有没有在讲同一件事。
+"""主线复看。按文章类型提示读者承诺，报告词汇重合和有多个小节时的篇幅分布。
 
-    python tools/check-thesis.py drafts/20261109-slug [更多目录...]
-    python tools/check-thesis.py drafts/*/
+    python tools/check-thesis.py drafts/20261109-slug --all
 
-为什么需要（2026-11-10，复盘立冬那篇）：
-    那篇稿子脚本全过（符号/事实/质感/结构/内容质检/选题对齐/违禁词/技能全绿），
-    但内容上是散的：10 个话题、3 个互相竞争的论点、1316 字没有方向。
-
-    现有检查器查不出这件事：
-      · check-quality   只查第一人称、开头抓手这类形式项
-      · check-structure 只查开头废话、结尾总结这类套话
-      · check-topic-align 查读者三问，且当时因 topic_id=None 直接跳过
-
-    而「发散」是可以机器判定的：如果每节讲的词和主论点不重叠、结尾讲的和开头不是一件事，
-    那它就是发散的。
-
-查四条：
-    ① 主论点落地率 —— 主论点的核心词在文中出现了多少
-    ② 结尾回扣开头 —— 结尾和开头是不是同一件事
-    ③ 单节占比 —— 有没有一节吃掉太多篇幅（像在写另一篇文章）
-    ④ 小标题主题离散度 —— 各节之间讲的还是不是一回事
-
-主论点从哪来：
-    优先 drafts.viewpoint，其次按 topic_id 去 topics.viewpoint 取。
-    取不到就只跑 ②③④（纯文本可判定的部分），并明确说明「无主论点可比对」。
+词频、首尾重合和小节占比仅是复看线索。退出码 5 表示待复看，3 表示不适用。
 """
 import glob
 import io
 import os
 import re
-import sqlite3
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ws_path
-DB = os.path.join(ws_path.resolve_workspace(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "workbench", "workbench.db")
+from check_context import draft_context, article_form, REVIEW, NOT_APPLICABLE
+
+PROMISE = {
+    '教程型': '读者能否按步骤操作，并判断自己做对了？',
+    '故事式': '读者能否跟随人物行动，看见转折和结果？',
+    '判断式': '例证能否支撑文章的判断，适用边界是否清楚？',
+    '辟谣式': '原说法、证据与更正能否一一对应？',
+    '实测式': '条件、过程和结果能否让读者判断参考价值？',
+    '清单式': '读者能否找到适合自己的条目并理解取舍？',
+    '介绍型': '读者能否看清用途、代价与适用人群？',
+    '共鸣式': '读者能否从具体情境辨认自己的感受？',
+}
 
 # 功能字：含这些字的 bigram 不算内容词
 FUNC = set("的了着是在也就都还又和与把被从对为以之其而且但却因所如若虽然则个么什一"
@@ -66,30 +52,6 @@ def cjk_len(t):
     return len(re.findall(r"[\u4e00-\u9fff]", t or ""))
 
 
-def load_thesis(draft_dir):
-    """按目录名反查草稿的 viewpoint。找不到返回空串。"""
-    name = os.path.basename(os.path.normpath(draft_dir))
-    try:
-        conn = sqlite3.connect(DB)
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT id, topic_id, viewpoint FROM drafts WHERE path LIKE ?",
-            (f"%{name}%",)).fetchone()
-        if row is None:
-            conn.close()
-            return "", None
-        vp = (row["viewpoint"] or "").strip()
-        if not vp and row["topic_id"]:
-            t = conn.execute("SELECT viewpoint FROM topics WHERE id=?",
-                             (row["topic_id"],)).fetchone()
-            if t:
-                vp = (t["viewpoint"] or "").strip()
-        conn.close()
-        return vp, row["id"]
-    except Exception:
-        return "", None
-
-
 def split_sections(text):
     """按 H2 切节。返回 (head, [(title, body), ...])。"""
     parts = re.split(r"^## (.+)$", text, flags=re.M)
@@ -109,11 +71,18 @@ def check(path):
     draft_dir = os.path.dirname(path)
     name = os.path.basename(os.path.normpath(draft_dir))
     total = cjk_len(body_noq)
+    draft, topic = draft_context(draft_dir)
+    form = article_form(draft, topic)
+    if form == '格言式':
+        print('不适用：格言式走技能专用检查')
+        return None
+    if form in PROMISE:
+        print(f'人工复看（{form}）{PROMISE[form]}')
     if total < 800:
         print(f"  -- {name:<32} {total:>5}字  (短于800字，跳过)")
-        return []
+        return [PROMISE[form]] if form in PROMISE else None
 
-    thesis, draft_id = load_thesis(draft_dir)
+    thesis = draft.get("viewpoint") or topic.get("viewpoint") or ""
     head, secs = split_sections(body_noq)
     head_text = re.sub(r"^#\s.*$", "", head, flags=re.M)
     problems = []
@@ -129,7 +98,7 @@ def check(path):
                 missing = "、".join(sorted(tb - hit)[:6])
                 problems.append(
                     f"主论点只落地了 {rate*100:.0f}%（{len(hit)}/{len(tb)} 个核心词）。"
-                    f"没写到的：{missing} —— 文章讲了别的事，主论点没兑现")
+                    f"没写到的：{missing}，请核对观点是否以不同措辞兑现")
     # 没有主论点不算本检查器的错：缺观点是选题层的问题，由选题提示词负责。
     # 这里只在输出里标注，不阻断——否则所有历史稿都会卡住。
     # ①④ 两项依赖主论点，无观点时自动跳过。
@@ -140,16 +109,18 @@ def check(path):
     else:
         tail = body_noq
     lead = head_text
+    if not secs:
+        lead, tail = head_text[:200], head_text[-200:]
     if cjk_len(lead) > 80 and cjk_len(tail) > 80:
         shared = bigrams(lead) & bigrams(tail)
         if len(shared) < ECHO_MIN:
             problems.append(
-                f"结尾和开头不是同一件事（共享核心词只有 {len(shared)} 个）。"
+                f"首尾词汇重叠较少（共享核心词只有 {len(shared)} 个）。"
                 f"开头讲的是：{re.sub(chr(10), '', lead)[:30]}…，"
-                f"结尾讲的是：{re.sub(chr(10), '', tail)[:30]}… —— 结尾另起炉灶了")
+                f"结尾讲的是：{re.sub(chr(10), '', tail)[:30]}…，请复看收束")
 
     # ③ 单节占比
-    if secs:
+    if len(secs) >= 2:
         sizes = [(t, cjk_len(b)) for t, b in secs]
         body_total = sum(n for _, n in sizes) or 1
         for t, n in sizes:
@@ -172,7 +143,7 @@ def check(path):
             if len(hit2) == 0 and cjk_len(b) >= 100:
                 problems.append(
                     f"「{t}」一节跟主论点之间一个核心词都没有（0/{len(tb2)}），"
-                    f"而它占正文 {share2*100:.0f}% —— 这一节在讲另一件事，是跑题节，删掉或压成一句")
+                    f"而它占正文 {share2*100:.0f}% —— 请复看与主线的关系")
             elif len(hit2) <= 1 and share2 > 0.30:
                 problems.append(
                     f"「{t}」一节占正文 {share2*100:.0f}%，但只碰到主论点的 {len(hit2)} 个核心词 —— "
@@ -183,30 +154,7 @@ def check(path):
     print(f"  {mark} {name:<32} {total:>5}字  主论点{len(bigrams(thesis)) if thesis else 0}词{tag}")
     for p in problems:
         print(f"       · {p}")
-    return problems
-
-
-# 创作中的状态：这些才需要被本检查器拦
-# queued 不算：它代表「已入队但还没开始写」，此时没有成稿可查。
-# 把 queued 算进来会让一堆从未开工的历史草稿永久卡住构建。
-ACTIVE = {"draft", "polished", "reviewed", "formatted"}
-
-
-def active_paths():
-    """返回处于创作中的草稿目录名集合。读不到 DB 就返回 None（不过滤）。"""
-    try:
-        conn = sqlite3.connect(DB)
-        rows = conn.execute("SELECT path, status FROM drafts").fetchall()
-        conn.close()
-        out = set()
-        for p, st in rows:
-            if not p:
-                continue
-            if (st or "") in ACTIVE:
-                out.add(os.path.basename(str(p).rstrip("/\\")))
-        return out
-    except Exception:
-        return None
+    return problems or ([PROMISE[form]] if form in PROMISE else [])
 
 
 def main():
@@ -225,11 +173,6 @@ def main():
 
     print("  论点一致性检查（这篇文章有没有在讲同一件事）")
     print("  " + "=" * 68)
-    act = None if check_all else active_paths()
-    if act is not None:
-        print(f"  只查创作中的稿子（{len(act)} 篇）；已完成的想看加 --all")
-        print()
-
     bad = 0
     checked = 0
     for d in dirs:
@@ -237,14 +180,19 @@ def main():
         if not os.path.isfile(p):
             print(f"  -- {os.path.basename(d):<32} 无 draft.md，跳过")
             continue
-        if act is not None and os.path.basename(os.path.normpath(d)) not in act:
+        if not check_all:
+            row, _ = draft_context(d)
+            if row and row.get('status') not in {'draft','polished','reviewed','formatted'}:
+                continue
+        result = check(p)
+        if result is None:
             continue
         checked += 1
-        if len(check(p)) > 0:
+        if result:
             bad += 1
     print()
-    print(f"  {bad} / {checked} 篇有论点一致性问题")
-    return 1 if bad else 0
+    print(f"  {bad} / {checked} 篇待复看")
+    return REVIEW if bad else 0 if checked else NOT_APPLICABLE
 
 
 if __name__ == "__main__":

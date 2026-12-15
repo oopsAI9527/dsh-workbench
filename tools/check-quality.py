@@ -73,7 +73,13 @@ def check(path):
 
     if cn < 400:
         print(f"  {name:<34} {cn:>5}字  —  (太短，跳过)")
-        return []
+        return None
+
+    from check_context import article_form, draft_context
+    form = article_form(*draft_context(os.path.dirname(os.path.abspath(path))))
+    if form == "格言式":
+        print("不适用：格言式走专用检查")
+        return None
 
     # ① 第一人称缺席
     # 不能只数「我」的次数：v11 里唯一的「我」是「我能照着做的事」，指的是读者。
@@ -85,10 +91,9 @@ def check(path):
         r"|我(?:在|也|就|还|不|没|真|第一)"
     )
     author_fp = len(AUTHOR_I.findall(body))
-    if author_fp == 0:
+    if author_fp == 0 and form == "实测式":
         problems.append(
-            f"作者没有以第一人称出现（全文「我」×{fp_all}，但都是指读者或泛指）"
-            f"——选题的读者三问多半没落地，文章站在分析者位置而不是读者位置")
+            f"实测式未命中作者亲历词（全文「我」×{fp_all}），请回看测试者、条件和结果的来源")
 
     # ② 最痛处被按下去
     hits2 = []
@@ -148,15 +153,18 @@ def main():
     print("  内容质感检查（视频 04 可机器判定的部分）")
     print("  " + "=" * 70)
     bad = 0
+    skipped = False
     for p in paths:
-        if check(p):
+        result = check(p)
+        skipped |= result is None
+        if result:
             bad += 1
     print()
     print(f"  {bad} / {len(paths)} 篇有问题")
     print()
     print("  说明：查出来的不一定都要改（比如某些题材本来就不适合第一人称），")
     print("        但每一条都该被看见并给出判断。纯语义部分交给骨架第⑥步的三问。")
-    return 1 if bad else 0
+    return 1 if bad else 3 if skipped else 0
 
 
 if __name__ == "__main__":

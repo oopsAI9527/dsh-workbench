@@ -68,7 +68,52 @@ DIRECT = [
      ["url", "share_url"], ("sentence_id", "https://www.douyin.com/hot/{}")),
 ]
 
-AGG = [("微博", "weibo"), ("知乎", "zhihu")]
+# ── 微博 / 知乎：直连官方热搜接口（2026-12-03 改写）──
+#
+# 原来这两个渠道走 60s.viki.moe 聚合（代码里叫 AGG）。2026-12-03 起那个站
+# 被 Cloudflare 停用：HTTP 429，body 是 "error code: 1027"
+# （This website has been suspended），微博/知乎连续几天全空 ——
+# 而代码里只是 try/except 记一条 note，界面上什么都看不出来，
+# 表现就是「7 个渠道只有 2~3 个有数据」。
+#
+# 改成直连官方接口，顺带解决另一个老问题：**聚合接口不给原文链接**，
+# 素材表那两列一直是「—」。直连能拿到真实原文地址。
+WEIBO_HOT = "https://weibo.com/ajax/side/hotSearch"
+ZHIHU_HOT = "https://api.zhihu.com/topstory/hot-lists/total?limit=50"
+
+
+def _hot_num(text):
+    """「944 万热度」→ 9440000。解析不出数字就返回空串（宁可空，不要假数字）。"""
+    s = str(text or "")
+    m = re.search(r"([\d.]+)\s*万", s)
+    if m:
+        try:
+            return str(int(float(m.group(1)) * 10000))
+        except Exception:
+            return ""
+    m = re.search(r"(\d+)", s)
+    return m.group(1) if m else ""
+
+
+def _row(platform, date, rank, title, hot, url, kind, tracks_fn):
+    """统一的行结构，跟 normalize() 产出的字段完全一致。"""
+    tracks = []
+    if tracks_fn:
+        try:
+            tracks = tracks_fn(title, top=3)
+        except Exception:
+            tracks = []
+    return {
+        "key": f"{platform}@{date}#{rank}",
+        "platform": platform,
+        "rank": rank,
+        "title": title,
+        "hot": str(hot) if str(hot).isdigit() else "",
+        "url": url,
+        "date": date,
+        "urlKind": kind,
+        "tracks": tracks,
+    }
 
 # ── AIHOT（AI 与 IT 渠道）──
 # 60s 聚合没有 AI/IT 频道（实测 36kr / hackernews / github / v2ex / ithome … 全部 404），
@@ -84,8 +129,61 @@ AIHOT = [
 ]
 
 
-def fetch_json(url, timeout=25, retries=2):
-    """取 JSON。抖音等站偶发 SSL 瞬时失败，所以重试一次。"""
+def _maybe_decompress(raw, ctype_header):
+    """按 Content-Encoding 解压。AIHOT 强制压缩传输（不压缩直接 406）。"""
+    enc = (ctype_header or "").lower().strip()
+    if enc == "gzip":
+        import gzip as _gz
+        return _gz.decompress(raw)
+    if enc == "br":
+        try:
+            import brotli as _br
+            return _br.decompress(raw)
+        except ImportError:
+            raise RuntimeError("接口用了 brotli 压缩，但没装 brotli 库（pip install brotli）")
+    if enc == "deflate":
+        import zlib as _zl
+        return _zl.decompress(raw, -_zl.MAX_WBITS)
+    return raw
+
+
+def fetch_json_gzip(url, headers, timeout=30, retries=2):
+    """取 JSON，带 gzip 协商。
+
+    为什么要单独一个函数（2026-12-03 加）
+    ------------------------------------
+    AIHOT 改了接口规则：它的 /api/v1/* **只发压缩后的内容**，
+    不带头部的请求一律返回 406，body 里写着：
+      {"title":"Compression required",
+       "detail":"AIHOT 的接口和 RSS 只发压缩后的内容：请求头加上 Accept-Encoding: gzip 或 br"}
+    我们原来不带 Accept-Encoding，于是 AI·热点 / AI·资讯 两个渠道
+    每天都采集失败、静默留空（实测 2026-12-03：7 个渠道只有 3 个有数据）。
+    """
+    last = None
+    for _ in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                enc = r.headers.get("Content-Encoding", "")
+            raw = _maybe_decompress(raw, enc)
+            for ch in ("utf-8", "gb18030"):
+                try:
+                    return json.loads(raw.decode(ch))
+                except Exception:
+                    continue
+            raise ValueError("response is not JSON")
+        except Exception as e:      # noqa: BLE001
+            last = e
+    raise last
+
+
+def fetch_json(url, timeout=25, retries=2, referer=None):
+    """取 JSON。抖音等站偶发 SSL 瞬时失败，所以重试一次。
+
+    referer：默认用 url 自己。但有些站会因此拒绝 —— 微博热搜接口就是，
+    Referer 填接口地址会 403，必须填站点首页（2026-12-03 踩过）。
+    """
     last = None
     for _ in range(retries + 1):
         try:
@@ -93,7 +191,7 @@ def fetch_json(url, timeout=25, retries=2):
                 "User-Agent": UA,
                 "Accept": "application/json,text/html,*/*",
                 "Accept-Language": "zh-CN,zh;q=0.9",
-                "Referer": url,
+                "Referer": referer or url,
             })
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
@@ -218,41 +316,55 @@ def main():
         except Exception as e:
             notes.append(f"{platform}: 失败 {type(e).__name__} {e}")
 
-    for platform, path in AGG:
-        try:
-            data = None
-            for _ in range(3):          # 聚合接口会抖动，重试两次
-                try:
-                    req = urllib.request.Request("https://60s.viki.moe/v2/" + path,
-                                                 headers={"User-Agent": UA})
-                    with urllib.request.urlopen(req, timeout=25) as r:
-                        data = json.loads(r.read().decode("utf-8"))
-                    break
-                except Exception:
-                    data = None
-            if data is None:
-                raise RuntimeError("三次都失败")
-            items = data.get("data", [])
-            rows = []
-            for i, t in enumerate(items, 1):
-                title = (t.get("title") or t.get("name") or "").strip()
-                if not title:
-                    continue
-                rows.append({
-                    "key": f"{platform}@{date}#{i}",
-                    "platform": platform,
-                    "rank": i,
-                    "title": title,
-                    "hot": str(t.get("hot_value") or t.get("hot") or ""),
-                    "url": "",                 # 聚合接口不给原文链接，留空
-                    "date": date,
-                    "urlKind": "无",
-                })
-            all_rows.extend(rows)
-            fetched_ok.add(platform)
-            notes.append(f"{platform}: {len(rows)} 条（聚合兜底）")
-        except Exception as e:
-            notes.append(f"{platform}: 失败 {type(e).__name__} {e}")
+    # ── 微博：直连官方热搜（2026-12-03 换掉已停用的 60s 聚合）──
+    try:
+        # Referer 必须是站点首页，填接口地址会被 403（2026-12-03 实测）
+        d = fetch_json(WEIBO_HOT, timeout=25, referer="https://weibo.com/")
+        items = (d.get("data") or {}).get("realtime") or []
+        rows = []
+        for i, t in enumerate(items, 1):
+            if not isinstance(t, dict):
+                continue
+            # word 是干净标题；word_scheme 带 #...# 包装，不用它
+            title = str(t.get("word") or t.get("note") or "").strip()
+            if not title:
+                continue
+            # 微博热搜「词条」直接拼搜索页，读者点开就能看讨论
+            rows.append(_row("微博", date, i, title, t.get("num"),
+                             "https://s.weibo.com/weibo?q=" + urllib.parse.quote("#" + title + "#"),
+                             "原文", _GUESS_TRACKS))
+        all_rows.extend(rows)
+        fetched_ok.add("微博")
+        notes.append(f"微博: {len(rows)} 条（直连）")
+    except Exception as e:
+        notes.append(f"微博: 失败 {type(e).__name__} {e}")
+
+    # ── 知乎：直连热榜 ──
+    try:
+        d = fetch_json(ZHIHU_HOT, timeout=30, referer="https://www.zhihu.com/")
+        items = d.get("data") or []
+        rows = []
+        for i, t in enumerate(items, 1):
+            if not isinstance(t, dict):
+                continue
+            tg = t.get("target") or {}
+            title = str(tg.get("title") or "").strip()
+            if not title:
+                continue
+            # 接口给的是 api.zhihu.com/questions/<id>，换成网页版地址才点得开
+            url = str(tg.get("url") or "").strip()
+            m = re.search(r"/questions/(\d+)", url)
+            if m:
+                url, kind = "https://www.zhihu.com/question/" + m.group(1), "原文"
+            else:
+                url, kind = "", "无"
+            rows.append(_row("知乎", date, i, title, _hot_num(t.get("detail_text")),
+                             url, kind, _GUESS_TRACKS))
+        all_rows.extend(rows)
+        fetched_ok.add("知乎")
+        notes.append(f"知乎: {len(rows)} 条（直连）")
+    except Exception as e:
+        notes.append(f"知乎: 失败 {type(e).__name__} {e}")
 
     # ── AIHOT：AI 与 IT 渠道 ──
     # 为什么接它：60s 聚合只有微博/知乎/抖音/头条，**没有 AI/IT 频道**（实测全部 404）。
@@ -262,10 +374,16 @@ def main():
     # AIHOT 使用说明明确：做定时同步/本地副本请用 JSON 接口，UA 用 aihot-api/2.0.0。
     for platform, path, kind in AIHOT:
         try:
-            req = urllib.request.Request(AIHOT_BASE + path,
-                                         headers={"User-Agent": AIHOT_UA, "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                data = json.loads(r.read().decode("utf-8"))
+            # Accept-Encoding 必须带（2026-12-03 修）：AIHOT 只发压缩内容，
+            # 不带这个头会返回 406 Compression required，两个 AI 渠道直接空着。
+            data = fetch_json_gzip(
+                AIHOT_BASE + path,
+                headers={
+                    "User-Agent": AIHOT_UA,
+                    "Accept": "application/json",
+                    "Accept-Encoding": "gzip",
+                },
+            )
             items = data.get("items") or []
             rows = []
             for i, it in enumerate(items, 1):
@@ -285,6 +403,19 @@ def main():
                     hot = str(it.get("score") or "")
                     extra = str(it.get("summary") or "")[:150]
                 orig = links.get("original") or ""
+                # 赛道标签（2026-12-03 补）：AIHOT 两条频道原来不带 tracks，
+                # 于是这批素材在选题/写作时没有赛道可用 —— 而这两个频道
+                # **本身就是 AI/IT 内容**，赛道是确定的，不该留空。
+                # 先按标题猜（能猜出更细的更好），猜不出来才用频道默认值。
+                _tr = []
+                if _GUESS_TRACKS:
+                    try:
+                        _tr = _GUESS_TRACKS(title, top=3)
+                    except Exception:
+                        _tr = []
+                if not _tr:
+                    _tr = [{"track": "AI 与科技", "score": 1.0,
+                            "hits": ["（AIHOT 频道默认）"]}]
                 rows.append({
                     "key": f"{platform}@{date}#{i}",
                     "platform": platform,
@@ -296,6 +427,7 @@ def main():
                     "urlKind": "原文" if orig else ("AIHOT" if links.get("aihot") else "无"),
                     "summary": extra,
                     "sourceName": src_name,
+                    "tracks": _tr,
                 })
             all_rows.extend(rows)
             fetched_ok.add(platform)

@@ -1,6 +1,6 @@
 {
-  "name": "dsh-workbench",
-  "version": "0.2.7",
+  "name": "dsh-moyu-workbench",
+  "version": "0.3.0",
   "private": true,
   "description": "墨鱼创作工作台 · 公众号选题→写稿→审稿→排版→配图→发布，加绘图工作台",
   "type": "module",
@@ -23,6 +23,7 @@
     "locale",
     "tools",
     "skills",
+    "assets",
     "cordis.patch.yml",
     "install.py",
     "SKILLS-CREDITS.md",

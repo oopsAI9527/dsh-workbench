@@ -86,7 +86,8 @@ def main():
     total = 0
     for f in target_files():
         if not os.path.isfile(f):
-            continue
+            print(f"缺少检查目标 {f}")
+            return 2
         probs = check_file(f)
         name = os.path.basename(f)
         if not probs:

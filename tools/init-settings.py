@@ -17,22 +17,24 @@ import re
 import sqlite3
 import subprocess
 import sys
-
-# winreg 只有 Windows 有。macOS / Linux 上直接 import 会抛 ModuleNotFoundError，
-# 整个脚本起不来；降级成 None 后，注册表那一级回退自动跳过，其余来源照常。
 try:
     import winreg  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - 非 Windows
+except ImportError:  # pragma: no cover
     winreg = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
 DB_PY = os.path.join(HERE, "workbench-db.py")
-# 库位置交给 ws_path 解析：装到 profile 里或另设 DSH_WORKBENCH_HOME 时，
-# 硬写 PLUGIN/.. 会指到不存在的目录，初始化会建出一个没人读的空库。
+
+# 走 ws_path 统一解析（2026-11-28 修）。
+# 原来这里写死 `WORKSPACE = os.path.dirname(PLUGIN)` —— 那只在开发环境成立
+# （插件放在 <workspace>/dsh-workbench/ 下）。安装环境下工作区被算成包的父目录，
+# 于是这个脚本往一个不存在的库里写配置，**界面上什么都不会变**，
+# 而且它打印的还是「新增 5 个」，看起来完全成功。其余脚本早就改走 ws_path 了，
+# 只有这一处漏了。
 sys.path.insert(0, HERE)
-import ws_path
-WORKSPACE = ws_path.resolve_workspace(PLUGIN)
+import ws_path  # noqa: E402
+WORKSPACE = ws_path.ensure_workspace(PLUGIN)
 DB = os.path.join(WORKSPACE, "workbench", "workbench.db")
 
 # 默认配置项。key 用小驼峰，界面直接按 key 读写。
@@ -77,12 +79,6 @@ DEFAULTS = [
      "1 或 2。发布脚本按这个数决定读几个槽位", "gzh"),
     ("wechatPublishSlot", "number", "发布用第几个号",
      "1 = 用第 1 个账号发布", "gzh"),
-    ("wechat1Name", "text", "账号 1 名称", "显示用", "gzh"),
-    ("wechat1AppId", "text", "账号 1 AppID", "公众号后台 → 开发 → 基本配置", "gzh"),
-    ("wechat1AppSecret", "secret", "账号 1 AppSecret", "注意 IP 白名单", "gzh"),
-    ("wechat2Name", "text", "账号 2 名称", "显示用，不用可留空", "gzh"),
-    ("wechat2AppId", "text", "账号 2 AppID", "不用可留空", "gzh"),
-    ("wechat2AppSecret", "secret", "账号 2 AppSecret", "不用可留空", "gzh"),
 
     # ── 账号级自动创作订阅（group=gzh，2026-11-18 加）──
     #
@@ -92,25 +88,22 @@ DEFAULTS = [
     #   两个号定位不同（一个写 AI，一个写民生），共用一个全局赛道就分不开了。
     #
     # 每天跑的逻辑：账号 N 订阅了哪些赛道 → 每个赛道各挑 1 篇最值得写的 → 各出一篇稿。
-    ("wechat1Tracks", "tracks", "账号 1 订阅赛道",
-     "这个号每天写哪些赛道，每个赛道出 1 篇。留空=不参与自动创作", "gzh"),
-    ("wechat1AutoWrite", "bool", "账号 1 参与每日自动创作",
-     "勾上=每天 7:15 自动选题并写稿（写到配图完成，不自动群发）", "gzh"),
-    ("wechat2Tracks", "tracks", "账号 2 订阅赛道",
-     "同上。留空=不参与", "gzh"),
-    ("wechat2AutoWrite", "bool", "账号 2 参与每日自动创作",
-     "同上", "gzh"),
 
     # 账号 3-5（2026-11-18 补）。
     # 一开始只给 1、2 加了订阅项，3-5 漏了 —— 结果界面上账号 3 之后就没有订阅选项。
     # 前端 WECHAT_MAX=5，五个槽位都能填凭据，订阅项也必须五个都有，
     # 否则「能配账号、不能订赛道」是个说不通的半成品。
-    ("wechat3Tracks", "tracks", "账号 3 订阅赛道", "同上。留空=不参与", "gzh"),
-    ("wechat3AutoWrite", "bool", "账号 3 参与每日自动创作", "同上", "gzh"),
-    ("wechat4Tracks", "tracks", "账号 4 订阅赛道", "同上。留空=不参与", "gzh"),
-    ("wechat4AutoWrite", "bool", "账号 4 参与每日自动创作", "同上", "gzh"),
-    ("wechat5Tracks", "tracks", "账号 5 订阅赛道", "同上。留空=不参与", "gzh"),
-    ("wechat5AutoWrite", "bool", "账号 5 参与每日自动创作", "同上", "gzh"),
+
+    # ── 账号配图角色（2026-11-28 加）──
+    #
+    # 为什么要有这一项：一个号长期用同一个角色配图，读者刷到图就认得出是这个号，
+    # 这是**辨识度**最省力的来源（比色调、比版式都直接）。
+    #
+    # 取值是绘图角色库里的 ID（如 CH-011），不是角色名 ——
+    # 名字会改，ID 不会。留空 = 不固定角色，按原来的方式配图。
+    #
+    # 生效范围：**封面 + 正文图都用这一个角色**（用户 2026-11-28 定的），
+    # 不是「只正文用」或「随机挑一张」。
 
     # ── 行为开关（group=gzh）──
     # 2026-11-16：默认改成关。用户要的是「一次做完」，骨架自己定，不要中途停。
@@ -252,21 +245,60 @@ def main():
         print(f"    ✅ {k}：已从原有位置导入（{v[:6]}…）")
 
     # ③ 从 config.yaml 补 wechat 槽位信息
+    #
+    # 2026-12-01 改：账号改成「按需新增的列表」，DEFAULTS 里不再预置
+    # wechat1~5 的字段行。所以这里不能再用 UPDATE（行不存在就什么都没发生），
+    # 要按 config.yaml 里实际有几个号，把对应的行**建出来**。
+    # 这样老工作区升级后，原有账号不会凭空消失。
     cfg_path = os.path.join(WORKSPACE, ".aws-article", "config.yaml")
     if os.path.isfile(cfg_path):
         txt = io.open(cfg_path, encoding="utf-8", errors="ignore").read()
         import re as _re
+
+        def ensure(key, kind, label, hint):
+            """该行不存在就建一个空的。返回 True 表示新建。"""
+            if conn.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone():
+                return False
+            if check_only:
+                return True
+            conn.execute(
+                "INSERT INTO settings(key, value, kind, label, hint, group_key, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)", (key, "", kind, label, hint, "gzh", now))
+            return True
+
         m = _re.search(r"^wechat_accounts:\s*(\d+)", txt, _re.M)
-        if m and not check_only:
-            conn.execute("UPDATE settings SET value=?, updated_at=? WHERE key=?",
-                         (m.group(1), now, "wechatAccounts"))
-            print(f"    ✅ wechatAccounts：config.yaml 里是 {m.group(1)}")
-        for i in (1, 2):
-            mm = _re.search(rf"^wechat_{i}_name:\s*\"?([^\"\n#]*)", txt, _re.M)
-            if mm and mm.group(1).strip() and not check_only:
+        n_slots = int(m.group(1)) if m else 0
+        made = 0
+        for i in range(1, n_slots + 1):
+            for field, kind, label, hint in [
+                ("Name", "text", "账号名", "显示用"),
+                ("AppId", "text", "AppID", "公众号后台 → 开发 → 基本配置"),
+                ("AppSecret", "secret", "AppSecret", "注意 IP 白名单"),
+                ("Tracks", "tracks", "订阅赛道", "这个号每天写哪些赛道"),
+                ("AutoWrite", "bool", "参与每日自动创作", "勾上=每天自动跑"),
+                ("Character", "character", "配图角色", "封面和正文图都用它"),
+                ("Disabled", "bool", "禁用", "禁用后不参与自动创作、不出现在发布选号"),
+            ]:
+                if ensure("wechat%d%s" % (i, field), kind, label, hint):
+                    made += 1
+        if made:
+            print(f"    为 {n_slots} 个账号补建了 {made} 个配置项")
+        # 名字从 config.yaml 同步（只在库里还空着的时候填，不覆盖用户在界面上改过的）
+        for i in range(1, n_slots + 1):
+            mm = _re.search(rf'^wechat_{i}_name:\s*"?([^"\n#]*)', txt, _re.M)
+            if not mm or not mm.group(1).strip():
+                continue
+            key = f"wechat{i}Name"
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if row and (row["value"] or "").strip():
+                continue
+            if not check_only:
                 conn.execute("UPDATE settings SET value=?, updated_at=? WHERE key=?",
-                             (mm.group(1).strip(), now, f"wechat{i}Name"))
-                print(f"    ✅ wechat{i}Name：{mm.group(1).strip()}")
+                             (mm.group(1).strip(), now, key))
+            print(f"    ✅ {key}：{mm.group(1).strip()}")
+        if m and not check_only:
+            conn.execute("UPDATE settings SET value=?, updated_at=? WHERE key='wechatAccounts'",
+                         (m.group(1), now))
 
     if not check_only:
         conn.commit()

@@ -311,6 +311,104 @@ def asset_notes():
     return d if isinstance(d, dict) else {}
 
 
+def account_character_slot(account_name):
+    """按公众号账号名，找出它配置的配图角色槽位号（1..5）。找不到返回 0。
+
+    **为什么按账号名而不是按 slot 号**：
+      配图发生在「某篇稿子要出图」时，那时手上只有草稿，草稿记的是赛道、
+      不是公众号槽位号。账号名是这套配置里唯一稳定的对应关系。
+
+    账号名从 settings 的 wechatN Name 读；留空或找不到返回 0，
+    调用方据此退回「不固定角色」的旧行为。
+    """
+    try:
+        db = os.path.join(WORKSPACE, "workbench", "workbench.db")
+        if not os.path.isfile(db):
+            return 0
+        conn = sqlite3.connect(db, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        hit = 0
+        want = (account_name or "").strip()
+        if not want:
+            return 0
+        for r in conn.execute(
+                "SELECT key, value FROM settings WHERE key LIKE 'wechat%Name' ORDER BY key"):
+            m = re.match(r"wechat(\d)Name$", r["key"] or "")
+            if not m:
+                continue
+            # **必须两边都非空才比**：空账号名和空配置相等，
+            # 会让「不存在的号」错配到第一个空槽位（实测踩过）。
+            got = (r["value"] or "").strip()
+            if got and got == want:
+                hit = int(m.group(1))
+                break
+        conn.close()
+        return hit
+    except Exception:
+        return 0
+
+
+def character_ref_for_account(account_name):
+    """给某个账号查出「配图角色」的基准图绝对路径。没有就返回 ""。
+
+    这是「一个号固定一个角色」的落地入口（2026-11-28 加）：
+      settings.wechatNCharacter 存角色 ID（如 CH-011）
+        → 在角色库里按 ID 找到该条目
+        → 取它的 img（相对技能根目录的路径）
+        → 拼成绝对路径给 asset-ref 用
+
+    任何一步失败都返回空串 —— 配图不能因为角色查不到就整个失败，
+    退回「不固定角色」是安全降级。
+    """
+    if not account_name:
+        return ""
+    slot = account_character_slot(account_name)
+    if not slot:
+        return ""
+    cid = ""
+    try:
+        import sqlite3
+        db = os.path.join(WORKSPACE, "workbench", "workbench.db")
+        conn = sqlite3.connect(db, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT value FROM settings WHERE key=?",
+                           ("wechat%dCharacter" % slot,)).fetchone()
+        conn.close()
+        cid = (row["value"] if row else "") or ""
+    except Exception:
+        return ""
+    cid = cid.strip()
+    if not cid:
+        return ""
+
+    # 在角色库里按 ID 找基准图。
+    #
+    # **必须走 asset_library() 而不是 norm_characters()**：
+    # norm_characters 只读官方预置（characters.json），自建角色全在
+    # image-library 的自定义库里 —— 而「一个号固定一个角色」要配的
+    # 恰恰是自建角色（墨鱼 IP 那几只），用 norm_characters 会一个都找不到。
+    try:
+        lib = asset_library()
+        items = (((lib or {}).get("categories") or {}).get("characters") or {}).get("items") or []
+        for c in items:
+            if str(c.get("id")) != cid:
+                continue
+            img = c.get("img") or ""
+            if not img:
+                return ""
+            # 自建角色的 img 是相对图库根目录的；官方的是相对技能根目录的。
+            # 两个根都试一遍，命中即用 —— asset_library 已经把不可用的置空，
+            # 所以这里能拿到的 img 必然是存在的路径，只需要拼对根。
+            for root in (skill_root(),):
+                full = os.path.join(root, img)
+                if os.path.isfile(full):
+                    return full
+            return ""
+    except Exception:
+        return ""
+    return ""
+
+
 def _asset_rows(cat, merge):
     """一个分类的条目：官方预置 + 自建。"""
     notes = asset_notes()
@@ -1190,6 +1288,18 @@ def _retry_count():
     except (TypeError, ValueError):
         n = 3
     return max(1, min(6, n))
+
+
+def effective_endpoint(cfg):
+    """返回**当前通道实际会请求的端点**。
+
+    为什么需要它：配置里同时有 submitUrl（GRS AI 用）和 openaiUrl（openai 兼容用），
+    但日志和库里原来硬编码打 cfg['submitUrl'] —— 在 openai 通道下，
+    那个端点根本没被请求过，报出来的是假信息，排查时会被带偏（2026-12-01 踩过）。
+    """
+    if cfg.get("channel") == CHANNEL_OPENAI:
+        return cfg.get("openaiUrl") or ""
+    return cfg.get("submitUrl") or ""
 
 
 def load_model_cfg(workspace):
@@ -2265,6 +2375,94 @@ def _clean_cover_options(raw):
     return out
 
 
+# ── 生成切入角度 + 作者人设 + 观点（对标文章 → 创作台）────────────────
+#
+# 2026-11-28 加。用户在创作台「创作要求」旁点【AI生成】，
+# 要的不是模板拼接，是让模型真读懂对标文章，产出**一份完整的观点方案**：
+# 作者人设 + 读者是谁 + 核心判断 + 论点链 + 语言纪律 + 进入场景 + 结尾。
+# 这是**同步调文本模型**（text_chat），和 polish-theme / article-brief 同一条通道。
+#
+# 结构范本来自用户给的一个「观点要求」示例（家长规矩那个），
+# 但**内容必须跟着当前主题走，不能照抄那个示例**——学的只是骨架：
+#   人设有取舍（关心什么、不关心什么）→ 读者用失败经历定义 → 核心判断是
+#   「X 取决于 A 不取决于 B」→ 论点链是「诊断→减法→落地→边界」→ 语言纪律
+#   是「允许什么、禁止什么」→ 从具体失效场景进入 → 结尾落在具体动作。
+GEN_ANGLE_SYSTEM = (
+    "你是公众号写作的选题参谋。用户给你一篇对标文章（别人的成稿）和它的话题，"
+    "你要帮他写一份**写作观点要求**，供他参考、可改。\n\n"
+    "下面是一份范文（关于「家长立规矩」的，只是给你看**结构和深度**，内容不要照抄）：\n\n"
+    "你是一位务实、不摆架子的写作者，关心的是家长的执行成本，不是理想状态。"
+    "读者是立过很多规矩、贴过规矩表、最后都不了了之的父母。"
+    "核心判断：规矩的价值取决于执行成本，不取决于数量。"
+    "四个论点：一是每多一条规矩，家长就要多一次监督和冲突，超过承受量后整体失效；"
+    "二是真正需要守住的只有安全、尊重他人、承担后果这三类；"
+    "三是规矩要能被孩子复述，说不清的就是没立；"
+    "四是违规后的处理要固定，家长的临场情绪不能成为变量。"
+    "语言短、直、具体，允许用「关键在」「要紧的是」表立场，但不堆口号、不列长清单、不写成自律手册。"
+    "从一个真实失效的场景进入：贴在冰箱上的那张表，前三天打了勾，第四天没人看。"
+    "先分析它为什么失效，再压缩到三类底线，然后示范三条规矩怎么用孩子听得懂的话说出来、"
+    "违规后怎么处理，最后讲家长自己也要守一条。"
+    "结尾落在「这周先减到三条」，不承诺效果。\n\n"
+    "现在，请**仿照这份范文的结构和深度**，为用户给的话题写一份新的写作观点要求。\n"
+    "**用第一人称「我」来写** —— 你现在就是这个写作者本人，直接用「我」的口吻说："
+    "我是谁、我站在什么位置、我要对谁说话、我的核心判断是什么。\n"
+    "**但只讲「立场和判断」，不要展开成完整正文**：不要真的去举三段故事、"
+    "不要写成一篇有开头有结尾的文章、不要大段叙事。"
+    "就两三段，把「我是谁 + 对谁说话 + 我怎么看这件事」说清楚即可。\n"
+    "**必须有的两样**（缺一不可）：\n"
+    "1) 作者人设 —— 开门就用第一人称交代「我是谁、站在什么位置」：是过来人、同行、"
+    "一起经历的人、还是替读者算账的人……要具体到「我关心什么、不关心什么」，"
+    "而且要站读者身边，不站对面教人。这是共情的来源，必须写。\n"
+    "2) 对主题的判断 —— 一句有立场、能立住的判断（不是「要理解父母」这种正确废话）。\n"
+    "其余（读者是谁、论点、语言纪律、进入场景、结尾）顺其自然，写到了更好，没单独写也不强求。\n"
+    "**内容完全围绕新话题**，不要出现「家长」「规矩」「孩子」这些范文里的词（除非新话题本来就有）。\n"
+    "用自然流畅的段落写，**不要用「作者人设：」「读者是谁：」这类字段标签**，"
+    "不要 markdown 标题、不要列表、不要编号。"
+)
+
+
+
+
+def gen_angle(topic, thesis, material, workspace=WORKSPACE):
+    """同步调文本模型，产出切入角度 + 作者人设 + 观点。
+
+    输入三样都带（用户 2026-11-28 定的口径）：
+      · topic    主题
+      · thesis   中心判断（可空）
+      · material 对标文章正文（可空，截断到合理长度防超 token）
+    只返回建议 JSON，**不改文件、不建草稿** —— 由前端写进创作台的输入框，用户可改。
+    """
+    topic = (topic or "").strip()
+    if not topic:
+        return {"ok": False, "error": "主题为空，先生成主题"}
+    mat = (material or "").strip()
+    if len(mat) > 2000:
+        mat = mat[:2000] + "\n…（原文较长，已截断）"
+    # 在 user 里**先立住作者人设**，让模型从这个「我」的身份出发写观点。
+    # 关键：是「第一人称讲立场」，不是「第三人称描述」，也不是「展开成完整正文」。
+    # 之前第三人称会写成「这位写作者是…」，太像说明书；第一人称才有代入感和共情。
+    user = ("你就是这篇文章的作者本人，用第一人称「我」写。\n"
+            "你的身份是：一个跟读者同处境、也在这条路上走过来的人——"
+            "不是老师、不是专家，是「也经历过、也栽过、后来摸到点门道」的过来人。\n"
+            "请你用「我」的口吻，写两三段：我是谁、站在什么位置、我要对谁说话、我的核心判断是什么。"
+            "只讲立场和判断，不展开成完整文章。\n\n"
+            "话题：%s" % topic)
+    if thesis:
+        user += "\n中心判断（作者已写，可据此收紧观点）：%s" % thesis
+    if mat:
+        user += "\n\n对标文章原文（别人的成稿，只做参考，不得照搬）：\n%s" % mat
+    r = text_chat(GEN_ANGLE_SYSTEM, user, workspace, 1000, temperature=0.7)
+    if not r.get("ok"):
+        return r
+    txt = (r.get("text") or "").strip()
+    # 模型按「范文」自由写出整份观点要求，直接整段返回，不做字段切割。
+    # 之前试过 JSON / 三行标记 / 七字段标记，模型都不稳定遵守；
+    # 改成「给范文 → 模仿产出」后，模型写自然段落最顺，内容也更厚。
+    if not txt:
+        return {"ok": False, "error": "模型返回空内容"}
+    return {"ok": True, "plan": txt, "model": r.get("model")}
+
+
 def article_brief(text, workspace=WORKSPACE):
     """读一整篇文章，产出一句封面画面描述。
 
@@ -2931,7 +3129,7 @@ def run_job(job_id, workspace=WORKSPACE, log_prefix=""):
         # 融合模式没给画幅时技能规定默认 3:4，所以用 built 里的实际画幅而不是原始参数。
         eff_ratio = built.get("ratio") or params.get("ratio") or ""
         size = job.get("size") or size_for_ratio(eff_ratio) or cfg["size"]
-        log(f"任务 #{job_id} 风格 {job.get('style_id')} 模型 {cfg['model']} 端点 {cfg['submitUrl']}")
+        log(f"任务 #{job_id} 风格 {job.get('style_id')} 模型 {cfg['model']} 端点 {effective_endpoint(cfg)}")
         if built.get("fusion"):
             log(f"风格融合：角色 {job.get('style_id')} × 场景 {params.get('sceneStyle')}")
         log(f"画幅 {eff_ratio or '未指定'} → 接口尺寸 {size}")
@@ -2967,7 +3165,7 @@ def run_job(job_id, workspace=WORKSPACE, log_prefix=""):
             assets.append(arm_results[arm])
 
         db_api({"op": "image-finish", "jobId": job_id, "assets": assets,
-                "calls": len(assets), "model": cfg["model"], "endpoint": cfg["submitUrl"],
+                "calls": len(assets), "model": cfg["model"], "endpoint": effective_endpoint(cfg),
                 "promptZh": built["zh"], "promptEn": built["en"],
                 "usageNote": f"任务 #{job_id}"})
         log(f"完成：{len(assets)} 张（计费 {len(assets)} 次）")
@@ -3289,6 +3487,14 @@ def main():
                    help="文章全文；也可以传 @相对路径 让脚本自己读（长文走文件，避开命令行长度上限）")
     p.add_argument("--workspace", default=WORKSPACE)
 
+    p = sub.add_parser("gen-angle",
+                       help="据话题+中心判断+对标原文，生成切入角度/作者人设/观点（同步调文本模型，只给建议）")
+    p.add_argument("--topic", required=True)
+    p.add_argument("--thesis", default="")
+    p.add_argument("--material", default="",
+                   help="对标文章正文；也可传 @相对路径 让脚本自己读")
+    p.add_argument("--workspace", default=WORKSPACE)
+
     p = sub.add_parser("illustrate-writeback",
                        help="把某篇文章已出的插图写回正文（占位符替换 + 重排版）")
     p.add_argument("--draft", required=True, help="草稿 id")
@@ -3355,6 +3561,21 @@ def main():
                                  ensure_ascii=False))
                 return 0
         print(json.dumps(article_brief(src, args.workspace), ensure_ascii=False))
+        return 0
+    if args.cmd == "gen-angle":
+        mat = args.material or ""
+        if mat.startswith("@"):
+            relp = mat[1:].lstrip("/\\")
+            fp = os.path.join(args.workspace, relp)
+            try:
+                with io.open(fp, encoding="utf-8") as f:
+                    mat = f.read()
+            except Exception as e:
+                print(json.dumps({"ok": False, "error": f"读不到原文：{e}"},
+                                 ensure_ascii=False))
+                return 0
+        print(json.dumps(gen_angle(args.topic, args.thesis, mat, args.workspace),
+                         ensure_ascii=False))
         return 0
     if args.cmd == "illustrate-writeback":
         print(json.dumps(write_back_illustrations(args.draft, args.workspace),
@@ -3427,7 +3648,7 @@ def main():
                           # 融合模式没给画幅时技能规定默认 3:4，这里要跟着走，否则又是「提示词说 3:4、实际 1:1」
                           "size": size_for_ratio(b.get("ratio") or args.ratio or "") or cfg["size"],
                           "ratioToSize": RATIO_TO_SIZE,
-                          "quality": cfg["quality"], "endpoint": cfg["submitUrl"]},
+                          "quality": cfg["quality"], "endpoint": effective_endpoint(cfg)},
                          ensure_ascii=False))
         return 0
     if args.cmd == "run":

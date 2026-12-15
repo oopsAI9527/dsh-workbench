@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""质感检查：给 MS-008「人格叙事体」这类克制风格用的尺子。
+"""质感检查：给 MS-008「墨鱼风格」这类克制风格用的尺子。
 
     python tools/check-texture.py drafts/20260801-slug
 
@@ -11,7 +11,7 @@
     这两个互斥。用户决策：**风格优先，换尺子**——
     选了 MS-008 就不跑 aws 配额，改用这套质感检查。
 
-    对应教程 04《语言质感与文气》里能机器校验的部分。
+    对应语言质感与文气里能机器校验的部分。
 
 查 5 项：
     ① 形容词/程度副词密度（教程第一课：形容词换动词名词）
@@ -92,7 +92,7 @@ def check(path):
 
     if cn < 400:
         print(f"  {name:<34} {cn:>5}字  —  (太短，跳过)")
-        return []
+        return None
 
     # ① 形容词/程度副词密度
     hits = []
@@ -183,17 +183,20 @@ def main():
         print("  没有找到 draft.md")
         return 1
 
-    print("  质感检查（教程 04 可机器校验的部分）")
+    print("  质感检查（可机器校验的部分）")
     print("  " + "=" * 70)
     bad = 0
+    skipped = False
     for p in paths:
-        if check(p):
+        result = check(p)
+        skipped |= result is None
+        if result:
             bad += 1
     print()
     print(f"  {bad} / {len(paths)} 篇有问题")
     print()
     print("  说明：细节密度、克制程度、金句是否硬凑，需语义判断，交给 Agent 自检。")
-    return 1 if bad else 0
+    return 1 if bad else 3 if skipped else 0
 
 
 if __name__ == "__main__":

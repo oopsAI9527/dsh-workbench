@@ -30,9 +30,9 @@ import os
 import re
 import sys
 import urllib.request
-
-# winreg 只有 Windows 有。macOS / Linux 上直接 import 会抛 ModuleNotFoundError，
-# 整个脚本起不来；降级成 None 后，注册表那一级回退自动跳过，其余来源照常。
+# winreg 只有 Windows 有。macOS / Linux 上裸 import 会抛 ModuleNotFoundError，
+# 整个脚本起不来（这两个采集器是爆文库唯一的取数入口，起不来等于功能全废）。
+# 降级成 None 后，注册表那一级回退自动跳过，settings / 环境变量 / aws.env 照常。
 try:
     import winreg  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - 非 Windows
@@ -79,19 +79,20 @@ def _api_key_legacy():
     key = (os.environ.get("REDFOX_API_KEY") or "").strip()
     if key:
         return key
-    if winreg is not None:      # 非 Windows 没有注册表，跳过这一级
-        for root, path, name in [
-            (winreg.HKEY_CURRENT_USER, "Environment", "REDFOX_API_KEY"),
-            (winreg.HKEY_LOCAL_MACHINE,
-             r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "REDFOX_API_KEY"),
-        ]:
-            try:
-                with winreg.OpenKey(root, path) as h:
-                    v = (winreg.QueryValueEx(h, name)[0] or "").strip()
-                    if v:
-                        return v
-            except OSError:
-                continue
+    if winreg is None:      # 非 Windows：没有注册表这一级，直接报缺 Key
+        raise RuntimeError("缺少 REDFOX_API_KEY（非 Windows 平台请配环境变量或 aws.env）")
+    for root, path, name in [
+        (winreg.HKEY_CURRENT_USER, "Environment", "REDFOX_API_KEY"),
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "REDFOX_API_KEY"),
+    ]:
+        try:
+            with winreg.OpenKey(root, path) as h:
+                v = (winreg.QueryValueEx(h, name)[0] or "").strip()
+                if v:
+                    return v
+        except OSError:
+            continue
     raise RuntimeError("缺少 REDFOX_API_KEY（环境变量或 HKCU\\Environment 都没有）")
 
 
@@ -236,8 +237,29 @@ def main():
 
     notes = []
     ok_pairs = set()
+    skipped = []
     for date in want:
         bucket = {r["pid"]: r for r in archive["byDate"].get(date, [])}
+
+        # 已有数据就跳过（2026-11-20 加）
+        #
+        # 为什么必须跳：这个接口按次计费。原来无条件对每个日期跑 22 个分类，
+        # 哪怕昨天已经采过一遍、库里躺着 150 条，再点一次还是照花一遍钱。
+        # 用户补 7 天时，前 5 天可能都采过了，白烧 110 次请求。
+        #
+        # 判据不看条数（有些分类本身就少），看「哪些分类已经覆盖过」：
+        # 拿库里这一天的行里出现过的 cats 去比，覆盖了 ≥90% 分类就当采全了。
+        if bucket:
+            covered = set()
+            for r in bucket.values():
+                for c in (r.get("cats") or [r.get("category")]):
+                    if c:
+                        covered.add(c)
+            if len(covered) >= len(cats) * 0.9:
+                skipped.append(date)
+                notes.append(f"{date}: 已有 {len(bucket)} 条 / {len(covered)} 分类，跳过（省积分）")
+                continue
+
         got = 0
         for cat in cats:
             try:
@@ -272,6 +294,7 @@ def main():
         "categories": len(cats),
         "bytes": os.path.getsize(out_path),
         "notes": notes[:6],
+        "skipped": skipped,
         "out": out_path,
     }, ensure_ascii=False))
     return 0

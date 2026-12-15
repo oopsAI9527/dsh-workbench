@@ -26,9 +26,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-
-# winreg 只有 Windows 有。macOS / Linux 上直接 import 会抛 ModuleNotFoundError，
-# 整个脚本起不来；降级成 None 后，注册表那一级回退自动跳过，其余来源照常。
+# winreg 只有 Windows 有。macOS / Linux 上裸 import 会抛 ModuleNotFoundError，
+# 整个脚本起不来（这两个采集器是爆文库唯一的取数入口，起不来等于功能全废）。
+# 降级成 None 后，注册表那一级回退自动跳过，settings / 环境变量 / aws.env 照常。
 try:
     import winreg  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - 非 Windows
@@ -70,15 +70,16 @@ def _api_key_legacy():
     key = os.environ.get("REDFOX_API_KEY")
     if key:
         return key
-    if winreg is not None:      # 非 Windows 没有注册表，跳过这一级
-        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-            try:
-                with winreg.OpenKey(hive, r"Environment") as h:
-                    val, _ = winreg.QueryValueEx(h, "REDFOX_API_KEY")
-                    if val:
-                        return val
-            except OSError:
-                pass
+    if winreg is None:      # 非 Windows：没有注册表这一级
+        return ""
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r"Environment") as h:
+                val, _ = winreg.QueryValueEx(h, "REDFOX_API_KEY")
+                if val:
+                    return val
+        except OSError:
+            pass
     raise SystemExit("缺少 REDFOX_API_KEY：请设环境变量或写到用户环境变量里")
 
 
@@ -258,8 +259,26 @@ def main():
 
     notes = []
     total = 0
+    skipped = []
     for date in want:
         bucket = by_date.get(date) or []
+
+        # 已有数据就跳过（2026-11-20 加，与 collect-gzh.py 同一套逻辑）
+        #
+        # 接口按次计费。原来无条件对每个日期跑全部 25 个分类，
+        # 哪怕这个日期已经采过、库里躺着上千条，再点一次还是照花一遍钱。
+        if bucket:
+            covered = set()
+            for r in bucket:
+                for c in (r.get("cats") or [r.get("category")]):
+                    if c:
+                        covered.add(c)
+            if len(covered) >= len(cats) * 0.9:
+                skipped.append(date)
+                notes.append("%s: 已有 %d 条 / %d 分类，跳过（省积分）"
+                             % (date, len(bucket), len(covered)))
+                continue
+
         fresh = []
         for cat in cats:
             rows, note = pull(cat, date)

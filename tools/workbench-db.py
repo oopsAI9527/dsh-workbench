@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""墨鱼创作工作台 · SQLite 数据层（Agent 侧）
+"""创作工作台 · SQLite 数据层（Agent 侧）
 
 用法：
     python tools/workbench-db.py init
@@ -10,13 +10,19 @@
     python tools/workbench-db.py set-topic --id 1 --status selected
     python tools/workbench-db.py add-draft --topic-id 1 --title "..." --skill khazix-writer --track 社会文化观察
     python tools/workbench-db.py list-drafts
-    python tools/workbench-db.py add-publish --draft-id 1 --method draft --account 你的公众号名
+    python tools/workbench-db.py add-publish --draft-id 1 --method draft --account 吾墨
     python tools/workbench-db.py list-publishes
     python tools/workbench-db.py export          # 导出 UI 快照（服务器 API 做好前的桥）
 
 三层职责（与 2026-10-05 的定案一致）：
     存 = 这个文件（SQLite）      传 = 暂用导出快照，后续换官方 Remote      写 = Agent 直接调此 CLI
 """
+
+import hashlib
+from pathlib import Path
+import re
+import tempfile
+from topic_fields import article_form_name, draft_config, insert_plan, structure_code, writing_config
 
 import argparse
 import datetime
@@ -45,7 +51,7 @@ PRAGMA foreign_keys = ON;
 --   两段式的第一段。UI 只能写这里；分析由 Agent 跑选题 skill 完成。
 CREATE TABLE IF NOT EXISTS topic_jobs (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  source_key    TEXT    UNIQUE,          -- 去重键，如 "今日头条#1"
+  source_key    TEXT,          -- 去重键，如 "今日头条#1"
   title         TEXT    NOT NULL,        -- 热点标题
   platform      TEXT,
   hot           TEXT,
@@ -53,6 +59,7 @@ CREATE TABLE IF NOT EXISTS topic_jobs (
   material_date TEXT,
   track         TEXT,                    -- 赛道，决定路由到哪个选题 skill
   skill         TEXT,                    -- 实际用的选题 skill（分析时回填）
+  rerun_of      INTEGER,
   preset_json   TEXT,                    -- 单次预设：{count, angle, exclude, viewpoint, kind, words}
   status        TEXT    NOT NULL DEFAULT 'pending',
                                          -- pending | running | done | failed
@@ -90,12 +97,38 @@ CREATE TABLE IF NOT EXISTS topics (
   status         TEXT    NOT NULL DEFAULT 'candidate',
                                          -- candidate | selected | writing | done | dropped
   created_at     TEXT    NOT NULL,
+  source_type      TEXT,
+  material_facts   TEXT,
+  material_missing TEXT,
+  public_theme     TEXT,
+  topic_role       TEXT,
+  reader_why_click TEXT,
+  reader_what_get  TEXT,
+  reader_why_share TEXT,
+  reader_who       TEXT,                   -- 读者是谁：用「他试过什么、失败了什么」定义（2026-11-27 加）
+  author_role      TEXT,                   -- 作者站在读者的哪个位置（共情的关键，同上）
+  score_emotion    INTEGER,
+  score_difference INTEGER,
+  score_audience   INTEGER,
+  score_window     INTEGER,
+  structure_type   TEXT,
+  article_form     TEXT,
+  form_reason      TEXT,
+  source_url       TEXT,
+  source_platform  TEXT,
+  direction        TEXT,
   updated_at     TEXT
 );
 
 -- 创作库：一篇稿子
 --   状态机对应流水线 5→11：queued(待写) → draft(初稿) → polished(打磨)
---                            → reviewed(审稿) → formatted(排版) → illustrated(配图) → published
+--                            → reviewed(审稿) → formatted(排版) → illustrated(配图)
+--                            → draftbox(已入草稿箱)  ← **终态**
+--
+--   为什么到 draftbox 就结束（2026-12-02 修）：原来后面还有一个 published(已群发)，
+--   但工作台只负责把稿子传进微信公众号草稿箱，**群发是用户在公众号后台手动做的**，
+--   程序拿不到那个事件，于是 published 永远不会有数据（实测全库 0 篇）。
+--   留一个永远到不了的状态，只会让界面上的阶段链条误导人，已删除。
 CREATE TABLE IF NOT EXISTS drafts (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   topic_id      INTEGER REFERENCES topics(id) ON DELETE SET NULL,
@@ -103,6 +136,7 @@ CREATE TABLE IF NOT EXISTS drafts (
   digest        TEXT,                    -- 摘要（80-128 字，发布必需）
   viewpoint     TEXT,                    -- 观点，从选题方案带过来，一路传到审稿
   track         TEXT,                    -- 赛道
+  account_slot  INTEGER,                 -- 发布账号的槽号（wechatN）；空=未定，配图/发布时回退按赛道推断
   skill         TEXT,                    -- 写作技能
   skill_class   TEXT,                    -- A | B —— 决定下游能否自动跑
   status        TEXT NOT NULL DEFAULT 'queued',
@@ -115,6 +149,9 @@ CREATE TABLE IF NOT EXISTS drafts (
   theme         TEXT,                    -- 创作主题（用户输入原文，不加工）
   materials     TEXT,                    -- 参考素材（粘贴正文，最多 5000 字）
   requirement   TEXT,                    -- 用户要求（观点/风格/角度）
+  retitle_json    TEXT,
+  retitle_version INTEGER NOT NULL DEFAULT 0,
+  retitle_body_hash TEXT,
   config_json   TEXT,                    -- 其余配置：{words, tone, skillManual, genre}
   created_at    TEXT NOT NULL,
   updated_at    TEXT
@@ -141,8 +178,8 @@ CREATE INDEX IF NOT EXISTS idx_drafts_topic    ON drafts(topic_id);
 CREATE INDEX IF NOT EXISTS idx_publishes_draft ON publishes(draft_id);
 
 -- ── 文字风格库 ─────────────────────────────────────────────────────
--- 为什么单独一张表：`drafts.skill` 指的是**写作技能**（aws / 卡兹克 / 娱乐套件，
--- 决定走哪套硬规则），而「风格」是**同一技能下的语气变体**（哄睡体 / 划重点体）。
+-- 为什么单独一张表：`drafts.skill` 指的是**写作技能**（墨鱼方法论等，
+-- 决定走哪套硬规则），而「风格」是**同一技能下的语气变体**（如墨鱼风格 / 卡兹克体）。
 -- 两者是不同维度：一个草稿 = 一个 skill + 一个 style。
 --
 -- ⚠️ 2026-11-05 重构：**整份风格就是一段 Markdown**（body_md），不再拆成
@@ -167,7 +204,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS writing_styles (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   code          TEXT    NOT NULL UNIQUE,   -- 短代号，如 MS-001，草稿 config_json 里引用它
-  name          TEXT    NOT NULL,          -- 显示名，如「民生科普 · 哄睡体」
+  name          TEXT    NOT NULL,          -- 显示名，如「墨鱼风格」「卡兹克体」
   kind          TEXT    NOT NULL DEFAULT 'personal',
                                            -- personal 个人（自建）| system 系统（内置）
   desc          TEXT,                      -- 一句话说明（卡片副标题）
@@ -185,6 +222,111 @@ CREATE TABLE IF NOT EXISTS writing_styles (
 
 CREATE INDEX IF NOT EXISTS idx_styles_kind   ON writing_styles(kind, status);
 CREATE INDEX IF NOT EXISTS idx_styles_track  ON writing_styles(track);
+
+-- ── 灵感笔记（2026-11-21 加）──────────────────────────────────────
+-- 作者自己随手记的念头，不是外部素材。
+-- 与 topic_jobs 的区别：topic_jobs 是「一条热点要分析」，这里先攒着，
+-- 什么时候转选题由人决定；一条笔记可以转一个或多个选题方案。
+CREATE TABLE IF NOT EXISTS inspirations (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  text          TEXT    NOT NULL,        -- 灵感正文（一句话也行）
+  images_json   TEXT,                    -- 参考图 [{name,path,bytes}]，最多 5 张，落在 materials/inbox/
+  source_json   TEXT,                    -- 灵感来源：关联的爆文库条目（只能一篇）
+                                         --   {platform,key,title,url,hot,account,date}
+  track         TEXT,                    -- 赛道，空 = 未分类（可从来源的分类带出）
+  tags          TEXT,                    -- 逗号分隔的标签，便于筛（界面上已不展示，保留兼容）
+  status        TEXT    NOT NULL DEFAULT 'inbox',
+                                         -- inbox 刚记 | analyzing 分析中 | done 已出选题 | dropped 弃用
+  topic_ids     TEXT,                    -- 生成过的选题 id，逗号分隔（一条可转多个）
+  job_id        INTEGER,                 -- 复用 topic_jobs 的分析任务
+  note          TEXT,                    -- 用户备注 / 失败原因
+  created_at    TEXT    NOT NULL,
+  updated_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_insp_status ON inspirations(status);
+CREATE INDEX IF NOT EXISTS idx_insp_track  ON inspirations(track);
+
+-- ── 对标账号（2026-11-21 加）──────────────────────────────────────
+-- 盯住的同行账号。采集 → 二创选题 / 蒸溜风格，两条用途共用一份账号登记。
+CREATE TABLE IF NOT EXISTS bench_accounts (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform      TEXT    NOT NULL DEFAULT 'gzh',
+                                         -- gzh 公众号 | xhs 小红书 | douyin 抖音 | toutiao 头条
+  account_id    TEXT,                    -- 平台侧唯一标识（公众号填微信号）
+  name          TEXT    NOT NULL,        -- 显示名
+  track         TEXT,                    -- 赛道，决定二创选题路由
+  is_self       INTEGER NOT NULL DEFAULT 0,
+                                         -- 1 = 自家号（蒸溜无授权问题）；0 = 他人号
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  article_count INTEGER NOT NULL DEFAULT 0,
+  last_crawl_at TEXT,
+  note          TEXT,
+  created_at    TEXT    NOT NULL,
+  updated_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bench_acc_platform ON bench_accounts(platform, enabled);
+
+-- ── 对标文章（2026-11-21 加）──────────────────────────────────────
+-- 采下来的原文。二创与蒸溜都从这里取。
+-- 保留 body_md 是为了蒸溜：风格需要完整正文，不能只有摘要。
+CREATE TABLE IF NOT EXISTS bench_articles (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id    INTEGER REFERENCES bench_accounts(id) ON DELETE CASCADE,
+  title         TEXT    NOT NULL,
+  url           TEXT,
+  published_at  TEXT,
+  word_count    INTEGER,
+  body_md       TEXT,                    -- 正文（蒸溜与二创的事实来源）
+  digest        TEXT,                    -- 摘要/导语
+  facts_json    TEXT,                    -- 从正文抽出的事实锚点
+  status        TEXT    NOT NULL DEFAULT 'new',
+                                         -- new 刚采 | analyzed 已出选题 | distilled 已蒸溜 | dropped 弃用
+  topic_ids     TEXT,                    -- 二创产生的选题 id
+  origin_hash   TEXT,                    -- 正文指纹，用于去重
+  read_count    INTEGER,                 -- 阅读数（上游列表接口给的；可能为 NULL）
+  is_image_post INTEGER NOT NULL DEFAULT 0,
+                                         -- 1 = 疑似贴图（干货全在图里，文字只是壳）
+                                         -- 只打标记不删数据；蒸溜时排除
+  crawled_at    TEXT    NOT NULL,
+  updated_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bench_art_account ON bench_articles(account_id, status);
+CREATE INDEX IF NOT EXISTS idx_bench_art_hash    ON bench_articles(origin_hash);
+
+-- ── 执行台账（2026-11-28 加）────────────────────────────────────────
+-- 一行 = 一次「谁触发的、跑了什么、成没成」。
+--
+-- 为什么要这张表：定时任务跑在 DSH 调度器里，工作台一无所知 ——
+-- 「今天 07:15 那次跑了吗？成没成？写了哪几篇？」全在会话里靠翻记录。
+-- 有了台账，工作台能直接查，也能在首页显示「今日执行」。
+--
+-- 与 DSH 调度的关系：**只记录，不调度**。
+-- 真正的触发仍在 DSH（持久化、能补投递），这里只负责留痕。
+CREATE TABLE IF NOT EXISTS run_logs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id        TEXT    NOT NULL,        -- 调用方生成的 UUID，start/finish 靠它配对
+  kind          TEXT    NOT NULL,        -- schedule 定时 | manual 手动 | agent Agent 自触发
+  task          TEXT    NOT NULL,        -- collect 采集 | topic 选题 | auto-write 自动创作
+                                         -- | bench 对标采集 | write 单篇写作 | image 配图
+  title         TEXT,                    -- 人读标题（如「每日自动创作流水线」）
+  status        TEXT    NOT NULL DEFAULT 'running',
+                                         -- running | done | failed | skipped | cancelled
+  summary       TEXT,                    -- 一句话结果（「写了 2 篇」「采集 1402 条」）
+  detail_json   TEXT,                    -- 结构化明细（稿件 id 列表、失败项等）
+  error         TEXT,                    -- 失败原因（status=failed 时）
+  source        TEXT,                    -- 触发来源：DSH 任务 id / 界面 / Agent
+  started_at    TEXT    NOT NULL,
+  finished_at   TEXT,
+  updated_at    TEXT
+);
+
+-- 查「今天跑了什么」和「某个 run 的最新状态」是最常用的两个入口
+CREATE INDEX IF NOT EXISTS idx_run_logs_started ON run_logs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_run_logs_runid   ON run_logs(run_id);
+CREATE INDEX IF NOT EXISTS idx_run_logs_status  ON run_logs(status, started_at DESC);
 """
 
 # 风格表 2026-11-05 重构：整份风格改成一段 Markdown（body_md）。
@@ -193,20 +335,58 @@ STYLE_NEW_COLUMNS = [
     ("body_md", "TEXT"),          # 整份风格提示词正文（Markdown）—— 唯一真源
 ]
 
+# 灵感笔记 2026-11-21 加「灵感来源」列（加列不加表，避免破 check-docs 的表数断言）。
+INSP_NEW_COLUMNS = [
+    ("source_json", "TEXT"),      # 关联的爆文库条目（只能一篇）
+]
+
+# 对标文章 2026-11-22 加「阅读数」与「疑似贴图」两列。
+#
+# 为什么要 read_count：上游 queryWorkList 本来就带 readCount，界面上选文章时
+# 也在显示，但入库时被丢掉了 —— 于是「已采文章」卡片上永远看不出这篇当初多少阅读。
+# 注意上游**不是每篇都给**（同一页里有的行 readCount 有值、有的是 null），
+# 所以列必须允许 NULL，显示时按「没有数据」处理，不能当 0 显示。
+#
+# 为什么要 is_image_post：贴图类文章（干货全在图片里）的文字撑不起风格样本，
+# 蒸溜时要排除。但**不能在采集时丢掉** —— 取正文的积分已经花掉了，
+# 丢掉只会让人白花一次；而且用户可能就是想看看那篇图。
+# 所以入库 + 打标记，蒸溜时按标记跳过，界面上把标记显示出来。
+BENCH_ART_NEW_COLUMNS = [
+    ("read_count", "INTEGER"),                    # 阅读数，上游可能不给
+    ("is_image_post", "INTEGER NOT NULL DEFAULT 0"),  # 1 = 疑似贴图
+]
+
+# 对标账号 2026-11-22 加「采集来的账号资料」列。
+# 这些字段全部来自 redfox 的搜账号接口，**不是用户手填的**：
+# 有了它们，「这个号到底是不是我要盯的那个」一眼能看出来（头像/简介/认证/地区），
+# 不用点进平台去核。字段命名对齐接口，避免中间再做一层翻译。
+BENCH_ACC_NEW_COLUMNS = [
+    ("avatar", "TEXT"),           # 头像 URL
+    ("desc", "TEXT"),             # 简介
+    ("verify", "TEXT"),           # 认证信息（"微信认证：xxx" / "机构认证"）
+    ("province", "TEXT"),         # 省（接口常为 null）
+    ("city", "TEXT"),             # 市（接口常为 null）
+    ("api_type", "TEXT"),         # 接口自带的分类（人文资讯…），**不等于**我们的赛道词表
+    ("rf_index", "REAL"),         # redfox 指数
+    ("tags_json", "TEXT"),        # 接口标签数组，存 JSON
+    ("qrcode", "TEXT"),           # 二维码 URL
+    ("last_publish_at", "TEXT"),  # 对方最近一次发文时间（不是我们采集的时间）
+    ("collected_at", "TEXT"),     # 这份资料是什么时候从 redfox 拉下来的
+]
+
 
 # 写作技能路由：按赛道选写作 skill，并标出 A/B 类。
 # A 类输出遵守 aws 套件配额（导语 80-128 字、加粗频率、金句格式），下游机器门禁能过；
-# B 类（娱乐套件、卡兹克）保留文风但过不了那些门禁——结构冲突，配置解决不了。
+# B 类（娱乐套件、长文技能）保留文风但过不了那些门禁——结构冲突，配置解决不了。
 # 所以 skill_class 必须入库，界面上才能看出「这篇能不能自动跑下游」。
+# 默认统一墨鱼方法论，不再按赛道分流（2026-11-23 改）。
+# 赛道差异交给选题方向与风格，不交给技能；技能只有墨鱼一个底座。
+# 旧的分流（娱乐→娱乐成稿、科技/教育→卡兹克）已移除，保留记录避免又加回来：
+#   娱乐/情感/八卦/明星/婚姻/猎奇 → write-entertainment-wechat-articles
+#   AI与科技/科技/教育/职场/成长 → khazix-writer
 WRITING_ROUTES = [
-    (("娱乐", "情感", "八卦", "明星", "婚姻", "猎奇"), "write-entertainment-wechat-articles", "B"),
-    # AI/科技 与 个人成长/职场：用卡兹克的长文语感（2026-10-11 由用户指定）。
-    # 关键词只覆盖这两个赛道，不会误伤别的：
-    #   「科技」只出现在「AI 与科技」；「教育」「职场」「成长」只出现在「教育与职场」。
-    (("AI 与科技", "AI与科技", "科技", "教育与职场", "教育", "职场", "个人成长", "成长"),
-     "khazix-writer", "B"),
 ]
-DEFAULT_WRITING = ("aws-wechat-article-writing", "A")
+DEFAULT_WRITING = ("moyu-writer", "B")
 
 
 def route_writing(track):
@@ -239,7 +419,7 @@ def _style_row(r):
 # ── 内置风格种子 ──────────────────────────────────────────────────
 # 为什么要有种子：空风格库打开是一片空白，用户不知道该填什么指标。
 # 这几个是**从本项目已实测的数据**定出来的（见 style-fingerprint 的三版对照：
-# 中性资讯平均句长 32 字 / 卡兹克口语 18 字 / 说明书清单 13 字），
+# 中性资讯平均句长 32 字 / 长文口语 18 字 / 说明书清单 13 字），
 # 不是拍脑袋的行业通用值。指标区间就是可验收的那把尺子。
 SEED_STYLES = [
     {
@@ -1042,21 +1222,77 @@ SEED_STYLES = [
 
 
 def seed_styles(conn):
-    """插入内置风格。**幂等**：已存在同 code 就跳过，不覆盖用户改过的内容。"""
+    """插入内置风格种子。
+
+    **幂等**：已存在同 code 就跳过，不覆盖用户改过的内容。
+
+    2026-12-09 修：归档过的不该被重新插回来
+    ----------------------------------------
+    原来只按 `SELECT id ... WHERE code=?` 判断存在，于是：
+
+      · 用户在界面点「归档」→ status 变 archived（行还在）→ 这里能查到 → 跳过 ✅
+      · 但如果行**真的被删掉**（手动清库、装新环境、迁移时漏了数据），
+        这里查不到 → **当成首次初始化，重新插一条 active 回来** ❌
+
+    用户的原话是「这 3 个不是删除掉了吗，怎么又还原了」——
+    实测 MS-001/002/003 的 created_at 和 updated_at 完全相同
+    （2026-12-02 21:26:56），说明它们建好之后从没被改动过，
+    归档动作根本没落库；而只要 code 查不到，init 就会重建。
+
+    现在的做法：**记住种过哪些 code**。settings 里存一份 `seededStyleCodes`，
+    只要某个 code 被记过，不管当前库里是 active、archived 还是**行已经被删掉**，
+    都不会再插回来。
+
+    三层判断，从强到弱：
+      1. settings.seededStyleCodes 里有这个 code → 跳过（最可靠，删了也不复活）
+      2. writing_styles 里有这个 code（任何 status）→ 跳过 + 补记到 1
+      3. 都没有 → 这是全新环境，插入 + 记到 1
+
+    想真正删掉某个内置风格，必须同时把它从 SEED_STYLES 里删掉，
+    并清掉 settings 里对应的记录 —— 这是刻意的：内置种子由代码定义，
+    不能因为库里少了一行就自己长回来。
+    """
+    # ① 读取「已种过」的 code 清单
+    seeded = set()
+    try:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key='seededStyleCodes'").fetchone()
+        if row and row["value"]:
+            seeded = set(x for x in str(row["value"]).split(",") if x.strip())
+    except Exception:
+        seeded = set()
+
     n = 0
     for s in SEED_STYLES:
-        exist = conn.execute("SELECT id FROM writing_styles WHERE code=?", (s["code"],)).fetchone()
+        code = s["code"]
+        # ① 记过就跳过（即便行已被删）
+        if code in seeded:
+            continue
+        # ② 不筛 status：归档(archived)也算「已种过」
+        exist = conn.execute(
+            "SELECT id, status FROM writing_styles WHERE code=?", (code,)).fetchone()
         if exist:
+            seeded.add(code)
             continue
         conn.execute(
             """INSERT INTO writing_styles (code, name, kind, desc, track, body_md,
                                           source_json, created_at, updated_at)
                VALUES (?,?,?,?,?,?,?,?,?)""",
-            (s["code"], s["name"], s["kind"], s["desc"], s["track"],
+            (code, s["name"], s["kind"], s["desc"], s["track"],
              s.get("body_md") or "",
              json.dumps(s["source"], ensure_ascii=False),
              now(), now()))
+        seeded.add(code)
         n += 1
+
+    # 写回清单
+    if seeded:
+        conn.execute(
+            "INSERT INTO settings (key, value, kind, label, hint, updated_at) "
+            "VALUES ('seededStyleCodes', ?, 'system', '已种过的内置风格', "
+            "'删了也不复活；要彻底移除请同时删 SEED_STYLES 条目', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (",".join(sorted(seeded)), now()))
     conn.commit()
     return n
 
@@ -1091,6 +1327,33 @@ def _add_column_if_missing(conn, table, column, decl):
     return False
 
 
+def migrate_job_reruns(conn):
+    """旧版内联 UNIQUE 不能直接 DROP，保留全部列、行、索引和触发器。"""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE name='topic_jobs' AND type='table'").fetchone()
+    if not row or not re.search(r'\bsource_key\s+TEXT\s+UNIQUE\b', row['sql'], re.I):
+        return
+    conn.execute('PRAGMA foreign_keys=OFF')
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='topic_jobs'").fetchone()['sql']
+            fresh = re.sub(r'(\bsource_key\s+TEXT)\s+UNIQUE\b', r'\1', ddl, flags=re.I)
+            if fresh == ddl:
+                return
+            schema = conn.execute("SELECT sql FROM sqlite_master WHERE tbl_name='topic_jobs' AND type IN ('index','trigger') AND sql IS NOT NULL").fetchall()
+            seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='topic_jobs'").fetchone()
+            conn.execute(re.sub(r'(?i)\bCREATE TABLE\s+"?topic_jobs"?', 'CREATE TABLE topic_jobs_new', fresh, count=1))
+            conn.execute('INSERT INTO topic_jobs_new SELECT * FROM topic_jobs')
+            conn.execute('DROP TABLE topic_jobs')
+            conn.execute('ALTER TABLE topic_jobs_new RENAME TO topic_jobs')
+            if seq:
+                conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='topic_jobs'", (seq[0],))
+            for item in schema:
+                conn.execute(item['sql'])
+    finally:
+        conn.execute('PRAGMA foreign_keys=ON')
+
+
 def ensure_schema(conn):
     """建表 + 迁移。
 
@@ -1115,7 +1378,7 @@ def ensure_schema(conn):
             renamed = True
     # 修复历史迁移留下的悬空外键（早期版本没有上面的 PRAGMA，已经写坏了）
     dangling = [r["name"] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%topics_legacy%'")]
+        "SELECT name FROM sqlite_master WHERE type='table' AND name != 'topics_legacy' AND sql LIKE '%topics_legacy%'")]
     for tname in dangling:
         cnt = conn.execute(f"SELECT COUNT(*) c FROM {tname}").fetchone()["c"]
         if cnt == 0:
@@ -1125,6 +1388,8 @@ def ensure_schema(conn):
             print(f"workbench-db: ⚠️ 表 {tname} 外键悬空且含 {cnt} 行，需手工迁移",
                   file=sys.stderr)
     conn.executescript(SCHEMA)
+    migrate_job_reruns(conn)
+    conn.execute('BEGIN IMMEDIATE')
     if renamed:
         # 旧行搬进待分析队列：它们本来就是「未分析的热点」，不是选题方案
         conn.execute("""
@@ -1135,38 +1400,53 @@ def ensure_schema(conn):
         conn.execute("DROP TABLE topics_legacy")
     # 列级迁移（给已存在的库补新列）
     _add_column_if_missing(conn, "topic_jobs", "preset_json", "TEXT")
-    _add_column_if_missing(conn, "topics", "viewpoint", "TEXT")
+    _add_column_if_missing(conn, "topic_jobs", "rerun_of", "INTEGER")
+    for col in ("viewpoint", "source_type", "material_facts", "material_missing", "public_theme",
+                "topic_role", "reader_why_click", "reader_what_get", "reader_why_share",
+                "reader_who", "author_role",
+                "structure_type", "article_form", "form_reason", "source_url", "source_platform", "direction", "updated_at"):
+        _add_column_if_missing(conn, "topics", col, "TEXT")
+    for col in ("score_emotion", "score_difference", "score_audience", "score_window"):
+        _add_column_if_missing(conn, "topics", col, "INTEGER")
     for col, decl in [("digest", "TEXT"), ("viewpoint", "TEXT"), ("skill_class", "TEXT"),
                       ("cover", "TEXT"), ("images_count", "INTEGER DEFAULT 0"),
                       ("review_issues", "INTEGER DEFAULT 0"), ("started_at", "TEXT"),
                       # 创作配置（2026-10-25）：主题/素材/要求原样存，供写作 skill 读取
                       ("theme", "TEXT"), ("materials", "TEXT"),
-                      ("requirement", "TEXT"), ("config_json", "TEXT")]:
+                      ("requirement", "TEXT"), ("config_json", "TEXT"), ("retitle_json", "TEXT"),
+                      ("retitle_version", "INTEGER NOT NULL DEFAULT 0"), ("retitle_body_hash", "TEXT"),
+                      # 发布账号（2026-12-01）：存槽号而不是账号名 —— 名字会改，槽号不会。
+                      # 自动创作按 pick-daily 选中的账号写进来；手动建稿可留空。
+                      # 空值时的下游行为：配图回退「按赛道唯一归属」推断，
+                      # 发布时由用户在选号框里挑。**不猜的时候绝不硬填**。
+                      ("account_slot", "INTEGER")]:
         _add_column_if_missing(conn, "drafts", col, decl)
     # 风格表三层扩展（2026-11-05）：定性画像 / 口语词库 / 范文摘录
     for col, decl in STYLE_NEW_COLUMNS:
         _add_column_if_missing(conn, "writing_styles", col, decl)
-    # 选题四步流程列（topic-pipeline.py --save 依赖）。
-    # SCHEMA 里的 topics 仍是旧版 22 列，而 topic-pipeline.py 按 34 列 INSERT，
-    # 缺列时报 "table topics has no column named source_type"，整批落库全失败。
-    for col, decl in [
-            ("source_type", "TEXT"), ("material_facts", "TEXT"),
-            ("material_missing", "TEXT"), ("public_theme", "TEXT"),
-            ("topic_role", "TEXT"),
-            ("reader_why_click", "TEXT"), ("reader_what_get", "TEXT"),
-            ("reader_why_share", "TEXT"),
-            ("score_emotion", "INTEGER"), ("score_difference", "INTEGER"),
-            ("score_audience", "INTEGER"), ("score_window", "INTEGER"),
-            ("structure_type", "TEXT"), ("source_url", "TEXT"),
-            ("source_platform", "TEXT")]:
-        _add_column_if_missing(conn, "topics", col, decl)
-    # 重跑链路（2026-11-18）：同一条素材分析完之后允许再出一批选题，
-    # 新记录用 rerun_of 指回上一条，旧选题不动。
-    # 源码里 enqueue-job 已经按这一列 INSERT，但**从没在这建过列**，
-    # 直接跑会报 "table topic_jobs has no column named rerun_of"。
-    _add_column_if_missing(conn, "topic_jobs", "rerun_of", "INTEGER")
+    # 灵感笔记「灵感来源」列（2026-11-21）
+    for col, decl in INSP_NEW_COLUMNS:
+        _add_column_if_missing(conn, "inspirations", col, decl)
+    # 对标账号「采集资料」列（2026-11-22）
+    for col, decl in BENCH_ACC_NEW_COLUMNS:
+        _add_column_if_missing(conn, "bench_accounts", col, decl)
+    # 对标文章「阅读数 + 疑似贴图」列（2026-11-22）
+    for col, decl in BENCH_ART_NEW_COLUMNS:
+        _add_column_if_missing(conn, "bench_articles", col, decl)
     _migrate_source_key_with_date(conn)
+    # ── 收敛历史状态（2026-12-02）──────────────────────────────
+    # drafts.status 里的 published（已群发）已从状态机删除：工作台只负责把稿子
+    # 传进公众号草稿箱，群发在公众号后台手动完成，程序永远收不到那个事件。
+    # 实测全库 0 篇，这里是「万一有残留」也归一到 draftbox，
+    # 免得界面上出现一个已不存在、又没有中文标签的状态。
+    try:
+        _n = conn.execute("UPDATE drafts SET status='draftbox' WHERE status='published'").rowcount
+        if _n:
+            print(f"  状态归一：{_n} 篇 published → draftbox")
+    except Exception:
+        pass
     _migrate_track_to_genre(conn)
+    conn.commit()
     # 2026-11-13：设置项归属工作台，生图台只看自己的那几项
     _add_column_if_missing(conn, "settings", "group_key", "TEXT")
     conn.commit()
@@ -1185,15 +1465,18 @@ TRACK_FIX = {
     "社会与文化": "文化与生活",
     "社会文化": "文化与生活",
     "常青": "文化与生活",
-    "体育": "体育与健康",
+    # 2026-11-18：「体育」已独立成正式赛道，**不能再当别名映射到「体育与健康」**
+    # —— 留着会把新赛道名又改回合并名，用户刚选的「体育」落库变成「体育与健康」。
+    # 旧数据里的「体育与健康」原样保留（用户决定不动历史数据）。
     "商业与消费": "财经与商业",
     # 更早的赛道关键词写法
     "爆款流量": "AI 与科技",
     "AI工具": "AI 与科技",
     "效率": "AI 与科技",
-    "娱乐": "娱乐与情感",
-    "情感": "娱乐与情感",
-    "八卦": "娱乐与情感",
+    # 2026-11-18：「娱乐」已是正式赛道，**不能再映射成「娱乐与情感」**
+    # （映射会把用户新选的「娱乐」改回旧合并名）。情感那部分归「两性关系」。
+    "八卦": "娱乐",
+    "情感": "两性关系",
 }
 
 
@@ -1247,6 +1530,111 @@ def now():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _insp_row(r):
+    """灵感笔记行 → 接口对象。
+
+    两处（list / set）共用一份，字段口径只有一处定义 ——
+    上次「来源为空」就是两处各写一份 SQL 造成的。
+    """
+    d = dict(r)
+    d["images"] = _json_list(d.pop("images_json", None))
+    d["topicIds"] = _json_list(d.pop("topic_ids", None))
+    # 灵感来源：单个对象（只能关联一篇爆文），空则 null
+    src = d.pop("source_json", None)
+    try:
+        d["source"] = json.loads(src) if src else None
+    except Exception:
+        d["source"] = None
+    return d
+
+
+def sync_inspiration(conn, job_id, topic_ids=None, status=None):
+    """选题跑完后，把结果回写到发起它的那条灵感上。
+
+    为什么需要这一步（2026-11-21 修）：灵感卡片有「分析中 / 已转选题」两个
+    状态，但在此之前**没有任何代码把 analyzing 转出去** —— 全仓搜索
+    `UPDATE inspirations` 只有 set-inspiration 一处，而它由用户手动点按钮
+    触发。结果就是：选题早就落库了，卡片却永远停在「分析中」，
+    「已转选题」页签永远是 0，`topic_ids`（注释写着「生成过的选题 id」）
+    也从来没人写过。
+
+    回写规则（用户 2026-11-21 定的）：
+      · topic_ids **累积**，只增不减 —— 一条灵感可能重跑多次，
+        卡片上「已出选题 N 个」要反映它一共产出过多少，不是最后一次。
+      · 成功 → done。
+      · 失败 → 从没出过选题的退回 inbox（让用户能直接再点一次生成）；
+        已经出过选题的退回 done，不是 inbox —— 那些选题还在选题库里，
+        「已转选题」不该凭空消失。两种情况都**不能停在 analyzing**：
+        用户看不出没成功，只会觉得界面卡住了。
+
+    返回被更新的灵感 id，没有则 None。
+    """
+    if not job_id:
+        return None
+    row = conn.execute("SELECT preset_json FROM topic_jobs WHERE id=?",
+                       (job_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        preset = json.loads(row["preset_json"] or "{}")
+    except Exception:
+        preset = {}
+    iid = preset.get("inspirationId")
+    if not iid:
+        return None
+
+    insp = conn.execute("SELECT topic_ids FROM inspirations WHERE id=?",
+                        (iid,)).fetchone()
+    if insp is None:
+        return None
+
+    sets, params = [], []
+    old = _json_list(insp["topic_ids"])
+    if topic_ids is not None:
+        # 累积去重：重跑产出的新 id 追加在后面，旧的保留。
+        # 用 dict.fromkeys 而不是 set —— 要保住首次生成的先后顺序，
+        # 卡片上的 id 顺序应当反映时间线。
+        merged = list(dict.fromkeys([int(x) for x in old if str(x).isdigit()]
+                                    + [int(x) for x in topic_ids if x is not None]))
+        sets.append("topic_ids=?")
+        params.append(json.dumps(merged, ensure_ascii=False))
+    if status:
+        # 「转过一次就永远是 done」优先于「失败退回 inbox」：
+        # 已经出过选题的灵感，重跑失败不该让「已转选题」凭空消失 ——
+        # 那些选题还在选题库里，卡片上「已出选题 N 个」也还在。
+        # 但也不能「保持原状」：重跑前前端已把它置成 analyzing，
+        # 不改就还是卡在「分析中」。所以显式退回 done。
+        # 只有从没出过选题的（topic_ids 为空）才退回 inbox 让用户重试。
+        if status == "inbox" and old:
+            status = "done"
+        sets.append("status=?")
+        params.append(status)
+    if not sets:
+        return iid
+
+    sets.append("updated_at=?")
+    params.append(now())
+    params.append(iid)
+    conn.execute(f"UPDATE inspirations SET {', '.join(sets)} WHERE id=?", params)
+    return iid
+
+
+def _json_list(raw):
+    """把库里存的 JSON 数组字符串还原成 list。
+
+    容错：空值 / 坏 JSON / 不是数组，一律返回 []。
+    为什么不用 json.loads 直接抛：这些字段是「附加信息」，
+    一个坏值不该让整个列表接口 500 —— 界面上少显示一栏，比整页打不开好。
+    """
+    if not raw:
+        return []
+    try:
+        v = json.loads(raw)
+    except Exception:
+        return []
+    return v if isinstance(v, list) else []
+
+
 def connect():
     os.makedirs(DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
@@ -1288,8 +1676,12 @@ def cmd_import_hot(args):
     conn = connect()
     ensure_schema(conn)
     added = skipped = 0
+    conn.execute('BEGIN IMMEDIATE')
     for r in pool:
-        key = r.get("key") or f"{r['platform']}#{r['rank']}"
+        key = r.get("key") or f"{r['platform']}@{day}#{r['rank']}"
+        if conn.execute('SELECT 1 FROM topic_jobs WHERE source_key=?', (key,)).fetchone():
+            skipped += 1
+            continue
         try:
             conn.execute(
                 """INSERT INTO topic_jobs
@@ -1330,13 +1722,42 @@ def cmd_add_topic(args):
 TOPIC_SELECT = """
 SELECT t.*,
        j.title         AS source_title,
-       j.platform      AS source_platform,
+       COALESCE(NULLIF(t.source_platform, ''), j.platform) AS joined_platform,
        j.hot           AS source_hot,
        j.material_date AS source_date,
-       j.url           AS source_url
+       COALESCE(NULLIF(t.source_url, ''), j.url) AS joined_url
 FROM topics t
-LEFT JOIN topic_jobs j ON j.source_key = t.source_key
+LEFT JOIN topic_jobs j ON j.id = COALESCE(t.job_id, (SELECT MAX(id) FROM topic_jobs WHERE source_key=t.source_key))
 """
+
+
+def topic_result(row):
+    result = dict(row)
+    result['source_platform'] = result.pop('joined_platform')
+    result['source_url'] = result.pop('joined_url')
+    result['direction'] = result.get('direction') or result.get('topic_role')
+    result['structure_type'] = structure_code(result.get('structure_type'))
+    result['article_form'] = article_form_name(result.get('article_form'))
+    return result
+
+
+def draft_result(row):
+    result = dict(row)
+    try:
+        config = json.loads(result['config_json'] or '{}')
+    except (ValueError, TypeError):
+        config = {}
+    inherited = dict(structure_type=result.pop('topic_structure'), article_form=result.pop('topic_form'),
+                     form_reason=result.pop('topic_form_reason'), direction=result.pop('topic_direction'),
+                     reader_what_get=result.pop('topic_reader_promise'), word_count=result.pop('topic_words'),
+                     angle=result.pop('topic_angle'), viewpoint=result.get('viewpoint'))
+    config = writing_config(inherited, config if isinstance(config, dict) else {})
+    result['config_json'] = json.dumps(config, ensure_ascii=False)
+    result.update(structure_type=config.get('structureType'), article_form=config.get('articleForm'),
+                  form_reason=config.get('formReason'), direction=config.get('direction'))
+    result['retitle'] = json.loads(result['retitle_json'] or '[]')
+    result['retitle_candidates'] = result['retitle']
+    return result
 
 
 def cmd_list_topics(args):
@@ -1400,17 +1821,19 @@ def cmd_set_topic(args):
 def cmd_add_draft(args):
     conn = connect()
     ensure_schema(conn)
-    conn.execute(
-        """INSERT INTO drafts (topic_id, title, skill, track, path, word_count, status, created_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (args.topic_id, args.title, args.skill or "", args.track or "",
-         args.path or "", args.words or None, args.status, now()))
-    conn.commit()
-    rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+    topic = conn.execute('SELECT * FROM topics WHERE id=?', (args.topic_id,)).fetchone() if args.topic_id else None
+    cfg = draft_config(conn, topic, {'words': args.words} if args.words else {}, title=args.title)
+    cur = conn.execute(
+        """INSERT INTO drafts (topic_id, title, skill, track, path, word_count, status, created_at,
+                               viewpoint, config_json) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (args.topic_id, args.title, args.skill or "", args.track or (topic['track'] if topic else ""),
+         args.path or "", args.words or None, args.status, now(), (topic['viewpoint'] if topic else None),
+         json.dumps(cfg, ensure_ascii=False)))
+    rid = cur.lastrowid
     if args.topic_id:
         conn.execute("UPDATE topics SET status='writing', updated_at=? WHERE id=?",
                      (now(), args.topic_id))
-        conn.commit()
+    conn.commit()
     conn.close()
     print(f"已建草稿：id={rid}  {args.title}")
     return 0
@@ -1427,10 +1850,16 @@ SELECT d.*, t.title AS topic_title, t.source_key AS topic_source_key,
          WHEN NULLIF(t.title, '') IS NOT NULL THEN 'topic'
          WHEN NULLIF(d.theme, '') IS NOT NULL THEN 'theme'
          ELSE ''
-       END AS source_kind
+       END AS source_kind,
+       t.structure_type AS topic_structure, t.article_form AS topic_form,
+       t.form_reason AS topic_form_reason, COALESCE(NULLIF(t.direction,''), t.topic_role) AS topic_direction,
+       t.reader_what_get AS topic_reader_promise, t.word_count AS topic_words, t.angle AS topic_angle,
+       t.titles_json AS topic_titles_json,
+       -- 时效复核用（2026-11-23 加）：写作指令据此判断「动笔前要不要重搜」。
+       t.score_window AS topic_window, t.created_at AS topic_created_at
 FROM drafts d
 LEFT JOIN topics t ON t.id = d.topic_id
-LEFT JOIN topic_jobs j ON j.source_key = t.source_key
+LEFT JOIN topic_jobs j ON j.id = COALESCE(t.job_id, (SELECT MAX(id) FROM topic_jobs WHERE source_key=t.source_key))
 """
 
 
@@ -1479,6 +1908,15 @@ SELECT p.*,
        d.theme  AS draft_theme,
        d.track  AS track,
        d.skill  AS skill,
+       -- 封面与草稿目录（2026-12-10 加）。
+       -- 发布记录要显示封面，封面存在草稿目录下（imgs/cover.png），
+       -- 前端用 cover + path 拼出 /api/workbench/asset 的 URL。
+       -- 这两列必须跟 drafts 一起查出来：publishes 表自己没存图，
+       -- 只在界面上再按 draft_id 补查一次就要多打一轮请求。
+       d.cover  AS cover,
+       d.path   AS draft_path,
+       d.word_count AS word_count,
+       d.images_count AS images_count,
        t.source_key AS topic_source_key,
        t.title      AS topic_title,
        j.title      AS job_title,
@@ -1497,7 +1935,7 @@ SELECT p.*,
 FROM publishes p
 LEFT JOIN drafts d ON d.id = p.draft_id
 LEFT JOIN topics t ON t.id = d.topic_id
-LEFT JOIN topic_jobs j ON j.source_key = t.source_key
+LEFT JOIN topic_jobs j ON j.id = COALESCE(t.job_id, (SELECT MAX(id) FROM topic_jobs WHERE source_key=t.source_key))
 """
 
 
@@ -1542,6 +1980,91 @@ def cmd_export(args):
     return 0
 
 
+def draft_markdown(row):
+    root = (Path(WORKSPACE) / 'drafts').resolve()
+    target = (Path(WORKSPACE) / (row['path'] or '') / 'draft.md').resolve()
+    if root not in target.parents or not target.is_file():
+        raise ValueError('未找到此草稿的 draft.md，请先保存正文')
+    return target
+
+
+def title_candidates(value):
+    if not isinstance(value, list):
+        raise ValueError('候选标题必须是数组')
+    items = []
+    for item in value:
+        entry = dict(item) if isinstance(item, dict) else {'title': item}
+        text = entry.get('title')
+        if not isinstance(text, str) or not text.strip() or len(text.splitlines()) != 1:
+            raise ValueError('每条候选必须有单行标题')
+        entry['title'] = text.strip()
+        items.append(entry)
+    return items
+
+
+def atomic_bytes(path, body):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def update_draft_titles(conn, req, select=False):
+    conn.execute('BEGIN IMMEDIATE')
+    row = conn.execute('SELECT * FROM drafts WHERE id=?', (req.get('id'),)).fetchone()
+    if row is None:
+        raise ValueError('草稿不存在')
+    version = row['retitle_version']
+    if (select or 'version' in req) and req.get('version') != version:
+        raise ValueError('标题候选已更新，请重新复核')
+    if not select:
+        items = title_candidates(req.get('retitle', req.get('candidates')))
+        digest = hashlib.sha256(draft_markdown(row).read_bytes()).hexdigest() if items else None
+        if req.get('bodyHash') and req['bodyHash'] != digest:
+            raise ValueError('正文已变化，请重新复核')
+        conn.execute('UPDATE drafts SET retitle_json=?, retitle_body_hash=?, retitle_version=?, updated_at=? WHERE id=?',
+                     (json.dumps(items, ensure_ascii=False), digest, version + 1, now(), row['id']))
+        conn.commit()
+        return {'ok': True, 'id': row['id'], 'retitle': items, 'retitle_version': version + 1}
+
+    title = req.get('title')
+    if not any(title == item['title'] for item in json.loads(row['retitle_json'] or '[]')):
+        raise ValueError('标题不在本稿当前候选中')
+    path = draft_markdown(row)
+    before = path.read_bytes()
+    if hashlib.sha256(before).hexdigest() != row['retitle_body_hash']:
+        raise ValueError('正文已变化，请重新复核')
+    for sibling in conn.execute('SELECT path FROM drafts WHERE id != ? AND path IS NOT NULL', (row['id'],)):
+        if (Path(WORKSPACE) / sibling['path'] / 'draft.md').resolve() == path:
+            raise ValueError('多个草稿共用同一正文路径，无法单独修改标题')
+    body = before.decode('utf-8')
+    heading = re.search(r'(?m)^(\ufeff?#[ \t]+)[^\r\n]*', body)
+    if heading is None:
+        raise ValueError('草稿缺少一级标题，请先核对正文')
+    after = (body[:heading.start()] + heading[1] + title + body[heading.end():]).encode('utf-8')
+    conn.execute("UPDATE drafts SET title=?, retitle_json='[]', retitle_body_hash=NULL, retitle_version=?, updated_at=? WHERE id=?",
+                 (title, version + 1, now(), row['id']))
+    if path.read_bytes() != before:
+        raise ValueError('正文已变化，请重新复核')
+    atomic_bytes(path, after)
+    try:
+        conn.commit()
+    except BaseException:
+        atomic_bytes(path, before)
+        raise
+    return {'ok': True, 'id': row['id'], 'title': title, 'retitle': [], 'retitle_version': version + 1}
+
+
 def cmd_api(args):
     """给 node 半用的 JSON 入口：stdin 读一个请求，stdout 写一个响应。
 
@@ -1577,7 +2100,7 @@ def cmd_api(args):
                 sql += " WHERE t.status=?"
                 params.append(status)
             sql += " ORDER BY t.id DESC"
-            out = {"ok": True, "topics": [dict(r) for r in conn.execute(sql, params)]}
+            out = {"ok": True, "topics": [topic_result(r) for r in conn.execute(sql, params)]}
         elif op == "enqueue-job":
             # 素材库点【入选题库】→ 进待分析队列（两段式的第一段）
             title = (req.get("title") or "").strip()
@@ -1589,13 +2112,8 @@ def cmd_api(args):
                 preset_json = json.dumps(preset, ensure_ascii=False) if preset else None
                 ts = now()
 
+                conn.execute('BEGIN IMMEDIATE')
                 # 同 key 的既有记录，按状态分成两类
-                #
-                # 为什么不用 IntegrityError 兜（2026-11-18 改）：
-                #   原来靠唯一约束抛异常来判断「已存在」，然后只允许 pending 覆盖、
-                #   已分析的一律拒绝。结果是「重跑」这个需求被彻底堵死 ——
-                #   用户想对同一条素材再出一批选题，界面报「已经分析过了」，
-                #   而那时旧选题可能已经删了。现在改成先查状态再决定。
                 rows = conn.execute(
                     "SELECT id, status FROM topic_jobs WHERE source_key=? ORDER BY id",
                     (key,)).fetchall() if key else []
@@ -1659,6 +2177,9 @@ def cmd_api(args):
         elif op == "fail-job":
             conn.execute("UPDATE topic_jobs SET status='failed', error=?, updated_at=? WHERE id=?",
                          (req.get("error") or "", now(), req.get("id")))
+            # 失败退回 inbox（2026-11-21）：停在 analyzing 用户看不出没成功，
+            # 只会觉得界面卡住了，也没法直接重试。
+            sync_inspiration(conn, req.get("id"), status="inbox")
             conn.commit()
             out = {"ok": True}
         elif op == "save-plans":
@@ -1676,6 +2197,22 @@ def cmd_api(args):
                         "SELECT * FROM topic_jobs WHERE id=?", (job_id,)).fetchone()
                     if job_row is not None:
                         src_key = job_row["source_key"]
+                # 来源兜底（2026-11-21 加）：
+                # 「灵感笔记」「对标二创」这两条链路本来就没有外部素材 key ——
+                # 灵感是作者自己的念头，二创的溯源在 bench_articles 里。
+                # 之前这里直接报错，导致这两条链路生成的选题永远存不进去。
+                # 现在按来源类型合成一个可追溯的 key：insp:<id> / bench:<id>。
+                if not src_key and job_row is not None:
+                    _preset = {}
+                    try:
+                        _preset = json.loads(job_row["preset_json"] or "{}")
+                    except Exception:
+                        _preset = {}
+                    _kind = _preset.get("kind") or ""
+                    if _kind == "inspiration" and _preset.get("inspirationId"):
+                        src_key = "insp:%s" % _preset["inspirationId"]
+                    elif _kind == "remix" and _preset.get("benchArticleId"):
+                        src_key = "bench:%s" % _preset["benchArticleId"]
                 if not src_key:
                     out = {"ok": False,
                            "error": f"无法确定来源：job #{job_id} 不存在，且没传 sourceKey"}
@@ -1683,28 +2220,15 @@ def cmd_api(args):
                     print(json.dumps(out, ensure_ascii=False))
                     return 1
                 ids = []
+                material = {**dict(job_row or {}), **(req.get("material") or {}),
+                            "source_key": src_key, "viewpoint": req.get("viewpoint"), "skill": req.get("skill")}
                 for p in plans:
-                    conn.execute(
-                        """INSERT INTO topics
-                             (job_id, source_key, title, track, skill, persona, kind, angle, hook, payoff,
-                              titles_json, best_title, digests_json, outline_json, word_count, effort,
-                              needs_material, viewpoint, status, created_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'candidate', ?)""",
-                        (job_id, src_key, p.get("title") or "（未命名）",
-                         p.get("track") or "", p.get("skill") or "", p.get("persona") or "",
-                         p.get("kind") or "", p.get("angle") or "", p.get("hook") or "",
-                         p.get("payoff") or "",
-                         json.dumps(p.get("titles") or [], ensure_ascii=False),
-                         p.get("bestTitle") or "",
-                         json.dumps(p.get("digests") or [], ensure_ascii=False),
-                         json.dumps(p.get("outline") or [], ensure_ascii=False),
-                         p.get("wordCount"), p.get("effort") or "",
-                         1 if p.get("needsMaterial") else 0,
-                         p.get("viewpoint") or req.get("viewpoint") or "", now()))
-                    ids.append(conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"])
+                    ids.append(insert_plan(conn, p, material, job_id, now()))
                 if job_id:
                     conn.execute("UPDATE topic_jobs SET status='done', skill=?, updated_at=? WHERE id=?",
                                  (req.get("skill") or "", now(), job_id))
+                    # 回写发起它的灵感（2026-11-21）：成功 → done + 累积 topic_ids
+                    sync_inspiration(conn, job_id, topic_ids=ids, status="done")
                 conn.commit()
                 out = {"ok": True, "ids": ids, "count": len(ids)}
         elif op == "add-topic":
@@ -1747,6 +2271,11 @@ def cmd_api(args):
                     print(json.dumps(out, ensure_ascii=False))
                     return 1
             track = req.get("track") or (topic["track"] if topic else "") or ""
+            # 发布账号槽号（2026-12-01 加）：这个话题归哪个号写/发。
+            # 自动创作链路由 pick-daily 选好账号后显式传进来；
+            # 手动建稿没传就留空 —— **不按赛道猜**（两个号订同一赛道时猜不准，
+            # 猜错会让配图用上别人的角色）。空值的下游回退见 article-images.py。
+            account_slot = req.get("accountSlot")
             title = req.get("title") or (topic["best_title"] if topic else "") \
                 or (topic["title"] if topic else "") or "（未命名）"
             viewpoint = req.get("viewpoint") or (topic["viewpoint"] if topic else "") or ""
@@ -1760,6 +2289,11 @@ def cmd_api(args):
             if not skill:
                 skill, klass = route_writing(track)
             theme = req.get("theme") or ""
+            # 自动选题入口只传 topicId，不带 theme；手动入口一直传。
+            # 少了它，写作指令里就少一段「主题」，自动稿和手动稿拿到的输入不一样。
+            if not theme and topic is not None:
+                theme = (topic["public_theme"] or topic["best_title"]
+                         or topic["title"] or "")
             materials = req.get("materials") or ""
             # ── 从选题组装完整素材（2026-11-08 加）──
             # 以前只存 req 里的 materials，选题加工拆出的素材事实、缺口、
@@ -1802,7 +2336,7 @@ def cmd_api(args):
             # 核心角度优先取选题的公共命题（它是可验证的命题，viewpoint 常为空）
             if topic is not None and not requirement:
                 try:
-                    requirement = (topic["public_theme"] or "") or requirement
+                    requirement = viewpoint or topic["public_theme"] or requirement
                 except Exception:
                     pass
             # config_json 只存结构化配置，正文类字段（theme/materials/requirement）单独存，
@@ -1810,13 +2344,18 @@ def cmd_api(args):
             cfg = req.get("config") or {}
             if not isinstance(cfg, dict):
                 cfg = {}
+            cfg = {**{k: req[k] for k in ('articleForm', 'formReason', 'structureType', 'direction', 'topicRole',
+                                           'readerPromise', 'words', 'titleSource', 'styleCode', 'styleName', 'styleBody')
+                       if k in req}, **cfg}
+            cfg = draft_config(conn, topic, cfg, title=req.get('title'))
             config_json = json.dumps(cfg, ensure_ascii=False) if cfg else ""
             conn.execute(
-                """INSERT INTO drafts (topic_id, title, digest, viewpoint, track, skill, skill_class,
+                """INSERT INTO drafts (topic_id, title, digest, viewpoint, track, account_slot,
+                                       skill, skill_class,
                                        theme, materials, requirement, config_json,
                                        status, started_at, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?)""",
-                (topic_id, title, digest, viewpoint, track, skill, klass,
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?)""",
+                (topic_id, title, digest, viewpoint, track, account_slot, skill, klass,
                  theme, materials, requirement, config_json, now(), now()))
             rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
             if topic_id:
@@ -1824,15 +2363,18 @@ def cmd_api(args):
                              (now(), topic_id))
             conn.commit()
             out = {"ok": True, "id": rid, "skill": skill, "skillClass": klass,
-                   "title": title, "track": track, "theme": theme}
+                   "title": title, "track": track, "theme": theme,
+                   "accountSlot": account_slot}
         elif op == "get-settings":
             # 密钥类只回打码值：界面只需要知道「配没配」，不需要明文。
             grp = (req.get("group") or "").strip()
 
             # 个别 channel 类型字段的下拉选项和生图那两个不一样，这里按 key 指定。
             # 文本模型通道要「DSH / OpenAI 兼容」，不能套生图的「GRS AI / OpenAI 兼容」。
-            # 2026-11-16 移除 dsh 通道：它返回带 reasoning 的无结构内容，
-            # 要在 node 侧额外过滤才能用，链路长、故障点多。统一走 OpenAI 兼容 API。
+            # 文本模型通道：只保留「OpenAI 兼容」。
+            # 2026-11-16 移除 DSH 通道（它返回带 reasoning 的无结构内容，
+            # 要在 node 侧额外过滤才能用），但**通道下拉本身保留** ——
+            # 以后要加别的通道（如 Anthropic 协议）直接往这里加一项就行。
             CHANNEL_OPTIONS = {
                 "textModel": [
                     {"value": "openai", "label": "OpenAI 兼容（第三方服务）"},
@@ -1873,6 +2415,86 @@ def cmd_api(args):
                                   "hasValue": bool(v),
                                   "value": v, "updatedAt": r["updated_at"]})
             out = {"ok": True, "settings": items}
+        elif op == "account-add":
+            # 新增一个公众号账号槽位（2026-12-01 加）。
+            #
+            # 为什么要有这个 op：原来槽位固定 1~5（前端 WECHAT_MAX=5、
+            # init-settings 预置 wechat1~5 六套字段），第 6 个账号无处可放。
+            # 现在改成「按需新增」：取现有最大槽号 +1，把该槽需要的 settings 行建出来。
+            #
+            # 槽号只增不复用：旧槽即使被禁用也占着号，避免历史 drafts/publishes
+            # 里记的「账号名」和「槽号」对不上（账号名是字符串、槽号是隐含的，
+            # 复用号会让两张表指向不同账号）。
+            name = (req.get("name") or "").strip()
+            if not name:
+                out = {"ok": False, "error": "name required"}
+            else:
+                nums = []
+                for r in conn.execute("SELECT key FROM settings WHERE key LIKE 'wechat%AppId'"):
+                    m = re.match(r'^wechat(\d+)AppId$', r["key"])
+                    if m:
+                        nums.append(int(m.group(1)))
+                slot = max(nums) + 1 if nums else 1
+                ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                # 一个账号要用的全部字段。group_key 统一 gzh，界面按它分组。
+                fields = [
+                    ("wechat%dName" % slot, "text", "账号名", "显示用"),
+                    ("wechat%dAppId" % slot, "text", "AppID", "公众号后台 → 开发 → 基本配置"),
+                    ("wechat%dAppSecret" % slot, "secret", "AppSecret", "注意 IP 白名单"),
+                    ("wechat%dTracks" % slot, "tracks", "订阅赛道", "这个号每天写哪些赛道"),
+                    ("wechat%dAutoWrite" % slot, "bool", "参与每日自动创作", "勾上=每天自动跑"),
+                    ("wechat%dCharacter" % slot, "character", "配图角色", "封面和正文图都用它"),
+                    ("wechat%dDisabled" % slot, "bool", "禁用", "禁用后不参与自动创作、不出现在发布选号"),
+                ]
+                for k, kind, label, hint in fields:
+                    if conn.execute("SELECT 1 FROM settings WHERE key=?", (k,)).fetchone():
+                        continue
+                    conn.execute(
+                        "INSERT INTO settings(key, value, kind, label, hint, group_key, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?)", (k, "", kind, label, hint, "gzh", ts))
+                conn.execute("UPDATE settings SET value=?, updated_at=? WHERE key=?",
+                             (name, ts, "wechat%dName" % slot))
+                # 账号数跟着变，发布脚本按它决定读几个槽位
+                conn.execute(
+                    "UPDATE settings SET value=?, updated_at=? WHERE key='wechatAccounts'",
+                    (str(slot), ts))
+                conn.commit()
+                out = {"ok": True, "slot": slot, "name": name}
+        elif op == "account-set":
+            # 改一个账号的字段 / 禁用 / 启用（2026-12-01 加）。
+            # 前端弹窗保存和列表上的「禁用·启用」都走这条：
+            # 只改传进来的 key，不碰没传的（避免把用户刚填的其它项冲掉）。
+            slot = req.get("slot")
+            try:
+                slot = int(slot)
+            except (TypeError, ValueError):
+                slot = 0
+            if slot < 1:
+                out = {"ok": False, "error": "slot required"}
+            else:
+                ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                patch = req.get("values") or {}
+                written = 0
+                for k, v in patch.items():
+                    # 只允许改本槽位自己的字段，防止越权写到别的槽
+                    if not str(k).startswith("wechat%d" % slot):
+                        continue
+                    row = conn.execute("SELECT key, kind FROM settings WHERE key=?", (k,)).fetchone()
+                    if not row:
+                        continue
+                    sv = str(v)
+                    # **secret 为空 = 不改，不是清空**（2026-12-01 加）：
+                    # 弹窗里 AppSecret 故意不回填（密码不该显示），
+                    # 用户不重填就会提交空串。直接写进去等于把密钥抹了 ——
+                    # 之后发布才发现「凭据没了」，很难查。
+                    # 其它字段允许写空串：Disabled/AutoWrite 的「关」本身就是空串。
+                    if row["kind"] == "secret" and sv.strip() == "":
+                        continue
+                    conn.execute("UPDATE settings SET value=?, updated_at=? WHERE key=?",
+                                 (sv, ts, k))
+                    written += 1
+                conn.commit()
+                out = {"ok": True, "slot": slot, "written": written}
         elif op == "set-settings":
             # 批量写。**空值跳过不覆盖**（界面上「没填」不等于「要清空」）。
             patch = req.get("values") or {}
@@ -2063,20 +2685,32 @@ def cmd_api(args):
                             out = {"ok": True, "id": did, "stamp": stamp,
                                    "restored": restored}
 
+        elif op == "save-draft-titles" or (op == "set-draft" and "retitle" in req):
+            if op == "set-draft" and set(req) - {"id", "op", "retitle", "version", "bodyHash"}:
+                raise ValueError('保存复核标题须单独调用，避免遗漏其他草稿更新')
+            out = update_draft_titles(conn, req)
+        elif op == "select-draft-title":
+            out = update_draft_titles(conn, req, select=True)
         elif op == "set-draft":
             # 回写草稿：状态推进、正文完成、封面、审稿结果…都走这里
             colmap = {"words": "word_count", "imagesCount": "images_count",
                       "reviewIssues": "review_issues", "skillClass": "skill_class",
-                      "configJson": "config_json"}
+                      "configJson": "config_json", "accountSlot": "account_slot"}
             fields, params = [], []
             # theme / materials / requirement / configJson：待写草稿允许改配置，
             # 改了之后重新点「开始创作」即可按新配置写，不必删了重建。
-            for k in ("title", "digest", "viewpoint", "track", "skill", "skillClass",
+            # accountSlot：允许改「这篇发哪个号」（「我的创作」里能改归属）。
+            for k in ("title", "digest", "viewpoint", "track", "accountSlot", "skill", "skillClass",
                       "status", "words", "path", "cover", "imagesCount", "reviewIssues",
                       "theme", "materials", "requirement", "configJson"):
                 if k in req and req[k] is not None:
+                    v = req[k]
+                    # account_slot 是整数列；传 "" 表示「清空归属」，要转成 NULL，
+                    # 否则 SQLite 会存成空串，之后 `if account_slot` 判断又会踩坑。
+                    if k == "accountSlot" and str(v).strip() == "":
+                        v = None
                     fields.append(f"{colmap.get(k, k)}=?")
-                    params.append(req[k])
+                    params.append(v)
             if not fields:
                 out = {"ok": False, "error": "没有要更新的字段"}
             else:
@@ -2095,6 +2729,85 @@ def cmd_api(args):
             conn.commit()
             out = {"ok": True}
         elif op == "list-drafts":
+            # 先按磁盘实际情况校正状态（2026-12-01 加）。
+            # 为什么需要：Agent 写完 <目录>/draft.md 却忘了调 set-draft 时，
+            # 库里的 status 还是 queued、word_count 为空 ——
+            # 创作台就一直显示「草稿已建，尚未收到写作进度」，
+            # 但磁盘上稿子其实早就写完了（实测遇到：2225 字的稿子界面说没写）。
+            # 这里在读取前顺手核对一次：目录里有 draft.md 且当前状态还是 queued、
+            # 字数空 → 按实际字数补成 draft。**只补空缺，不覆盖已有值。**
+            synced = 0
+            synced = 0
+            try:
+                # 工作区根 = workbench.db 所在目录的上一级（<ws>/workbench/workbench.db）
+                ws = os.path.dirname(os.path.dirname(os.path.abspath(DB_PATH)))
+                drafts_root = os.path.join(ws, "drafts")
+                drows = conn.execute(
+                    "SELECT id, path, status, word_count, created_at FROM drafts "
+                    "WHERE (word_count IS NULL OR word_count=0) "
+                    "AND (path IS NULL OR path='' OR status IS NULL OR status='queued' OR status='draft') "
+                    "ORDER BY id DESC LIMIT 30").fetchall()
+                # 同目录下已有 draft.md 的文件夹，按 mtime 倒序缓存一份 ——
+                # path 为空时靠它反查（见下面 fallback）
+                dirs_by_mtime = []
+                if os.path.isdir(drafts_root):
+                    for nm in os.listdir(drafts_root):
+                        fp = os.path.join(drafts_root, nm, "draft.md")
+                        if os.path.isfile(fp):
+                            dirs_by_mtime.append((os.path.getmtime(fp), nm, fp))
+                    dirs_by_mtime.sort(reverse=True)
+
+                for r in drows:
+                    dp = str(r["path"] or "").strip()
+                    full = ""
+                    if dp:
+                        md = dp if dp.endswith("draft.md") else os.path.join(dp, "draft.md")
+                        cand = md if os.path.isabs(md) else os.path.join(ws, md)
+                        if os.path.isfile(cand):
+                            full = cand
+                    if not full:
+                        # path 为空（Agent 还没回写）时的兜底：按创建日期在 drafts/ 下找
+                        # 名字以 yyyymmdd 开头、且**修改时间不早于建稿时间**的文件夹。
+                        # 为什么必须卡时间：同一天可能有好几篇，光按日期会认错稿子 ——
+                        # 认错比不认更糟（会把 A 的字数写到 B 身上）。
+                        created = str(r["created_at"] or "").replace("-", "")[:8]
+                        try:
+                            import datetime as _dt
+                            cts = _dt.datetime.strptime(str(r["created_at"]), "%Y-%m-%d %H:%M:%S").timestamp()
+                        except Exception:
+                            cts = 0
+                        for mt, nm, fp in dirs_by_mtime:
+                            if created and not nm.startswith(created):
+                                continue
+                            if cts and mt + 5 < cts:      # 比建稿还早的，不是这篇
+                                continue
+                            full = fp
+                            dirs_by_mtime = [x for x in dirs_by_mtime if x[1] != nm]
+                            break
+                    if not full:
+                        continue
+                    try:
+                        txt = io.open(full, encoding="utf-8", errors="ignore").read()
+                    except Exception:
+                        continue
+                    n = len([c for c in txt if '\u4e00' <= c <= '\u9fff'])
+                    if n < 200:      # 太短的不算「写完了」，别把半截稿当成品
+                        continue
+                    # path 一并补上：不补的话下次又找不到，也影响配图/排版
+                    rel = os.path.relpath(os.path.dirname(full), ws).replace("\\", "/") + "/"
+                    # 状态：已经往前走过（draft 之后的阶段）就别往回拉，
+                    # 只补「字数为空」这件缺的事。queued 才算没写过。
+                    newst = "draft" if (str(r["status"] or "") in ("", "queued")) else str(r["status"])
+                    conn.execute(
+                        "UPDATE drafts SET status=?, word_count=?, path=?, updated_at=? WHERE id=?",
+                        (newst, n, rel, now(), r["id"]))
+                    synced += 1
+                if synced:
+                    conn.commit()
+            except Exception:
+                # 兜底失败不影响主流程（读取草稿列表是只读操作，绝不能因为
+                # 同步失败就整个列表报错）。真出问题看 run-log，不往 stderr 刷。
+                pass
             status = req.get("status")
             # 复用模块级常量，别在这里再写一份 SQL ——
             # 写两份的话改了一处另一处不会跟着变（这次来源为空就是这么漏的）。
@@ -2104,7 +2817,8 @@ def cmd_api(args):
                 sql += " WHERE d.status=?"
                 params.append(status)
             sql += " ORDER BY d.id DESC"
-            out = {"ok": True, "drafts": [dict(r) for r in conn.execute(sql, params)]}
+            out = {"ok": True, "drafts": [draft_result(r) for r in conn.execute(sql, params)],
+                   "syncedFromDisk": synced}
         elif op == "list-publishes":
             out = {"ok": True, "publishes": [dict(r) for r in conn.execute(
                 PUBLISH_SELECT + " ORDER BY p.id DESC")]}
@@ -2167,6 +2881,331 @@ def cmd_api(args):
                     (code,) + tuple(payload.values()) + (now_s,))
                 conn.commit()
                 out = {"ok": True, "code": code, "created": True}
+        # ── 灵感笔记（2026-11-21 加）─────────────────────────────
+        elif op == "list-inspirations":
+            status = req.get("status")
+            sql = "SELECT * FROM inspirations"
+            params = []
+            if status:
+                sql += " WHERE status=?"
+                params.append(status)
+            sql += " ORDER BY id DESC"
+            rows = [_insp_row(r) for r in conn.execute(sql, params)]
+            out = {"ok": True, "inspirations": rows}
+
+        elif op == "add-inspiration":
+            text = (req.get("text") or "").strip()
+            if not text:
+                out = {"ok": False, "error": "text required"}
+            else:
+                now_s = now()
+                # 参考图最多 5 张（2026-11-21）：前端已限制，服务端再拦一道 ——
+                # 界面可以绕过，库里不该出现 9 张图的记录。
+                imgs = req.get("images") or []
+                if not isinstance(imgs, list):
+                    imgs = []
+                if len(imgs) > 5:
+                    imgs = imgs[:5]
+                # 灵感来源只能一篇：传数组也取第一条，多传的直接忽略。
+                src = req.get("source")
+                if isinstance(src, list):
+                    src = src[0] if src else None
+                conn.execute(
+                    "INSERT INTO inspirations (text, images_json, source_json, track, tags, status, created_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (text,
+                     json.dumps(imgs, ensure_ascii=False),
+                     json.dumps(src, ensure_ascii=False) if src else None,
+                     req.get("track") or "",
+                     req.get("tags") or "",
+                     req.get("status") or "inbox",
+                     now_s))
+                conn.commit()
+                rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+                out = {"ok": True, "id": rid}
+
+        elif op == "set-inspiration":
+            # 回写状态 / 赛道 / 标签 / 生成的选题 id。
+            # 只允许改这几个字段：text 与 images 是原始记录，改了就没法追溯当初记了什么。
+            did = req.get("id")
+            if not did:
+                out = {"ok": False, "error": "id required"}
+            else:
+                sets, params = [], []
+                for key, col in (("status", "status"), ("track", "track"), ("tags", "tags"),
+                                 ("note", "note"), ("jobId", "job_id")):
+                    if key in req and req[key] is not None:
+                        sets.append(f"{col}=?")
+                        params.append(req[key])
+                if "topicIds" in req and req["topicIds"] is not None:
+                    sets.append("topic_ids=?")
+                    params.append(json.dumps(req["topicIds"], ensure_ascii=False))
+                # 灵感来源可改可清空（传 null 表示取消关联）
+                if "source" in req:
+                    src = req["source"]
+                    if isinstance(src, list):
+                        src = src[0] if src else None
+                    sets.append("source_json=?")
+                    params.append(json.dumps(src, ensure_ascii=False) if src else None)
+                # 参考图整组替换（前端传完整数组）
+                if "images" in req and req["images"] is not None:
+                    imgs = req["images"] if isinstance(req["images"], list) else []
+                    sets.append("images_json=?")
+                    params.append(json.dumps(imgs[:5], ensure_ascii=False))
+                if not sets:
+                    out = {"ok": False, "error": "没有要更新的字段"}
+                else:
+                    sets.append("updated_at=?")
+                    params.append(now())
+                    params.append(did)
+                    conn.execute(f"UPDATE inspirations SET {', '.join(sets)} WHERE id=?", params)
+                    conn.commit()
+                    row = conn.execute("SELECT * FROM inspirations WHERE id=?", (did,)).fetchone()
+                    out = {"ok": True, "inspiration": _insp_row(row) if row else None}
+
+        elif op == "delete-inspiration":
+            conn.execute("DELETE FROM inspirations WHERE id=?", (req.get("id"),))
+            conn.commit()
+            out = {"ok": True}
+
+        # ── 对标账号（2026-11-21 加）─────────────────────────────
+        elif op == "list-bench-accounts":
+            rows = []
+            for r in conn.execute("SELECT * FROM bench_accounts ORDER BY id DESC"):
+                d = dict(r)
+                d["isSelf"] = bool(d.pop("is_self", 0))
+                d["enabled"] = bool(d.get("enabled", 1))
+                # 标签存的是 JSON 数组，前端要数组不要字符串（和 topicIds 一个处理法）
+                d["tags"] = _json_list(d.pop("tags_json", None))
+                rows.append(d)
+            out = {"ok": True, "accounts": rows}
+
+        elif op == "save-bench-account":
+            name = (req.get("name") or "").strip()
+            if not name:
+                out = {"ok": False, "error": "name required"}
+            else:
+                now_s = now()
+                aid = req.get("id")
+                payload = {
+                    "platform": req.get("platform") or "gzh",
+                    "name": name,
+                    "track": req.get("track") or "",
+                    "is_self": 1 if req.get("isSelf") else 0,
+                    "enabled": 0 if req.get("enabled") is False else 1,
+                }
+                # 备注也是「显式带才写」：前端表单里根本没有 note 字段，
+                # 无条件写 "" 会让「碰撞时更新资料」把用户手写的备注抹掉。
+                if "note" in req:
+                    payload["note"] = req.get("note") or ""
+                # 微信号也是「显式带才写」：它是采集来的唯一标识，
+                # 一次不带头像的保存不该把它冲掉（原来这里无条件写 ""，实测会清空）。
+                if "accountId" in req:
+                    payload["account_id"] = req.get("accountId") or ""
+                # 采集资料：只在请求**显式带了**这些 key 时才写。
+                # 用 req 里有没有这个 key 判断，而不是看值是否为空 ——
+                # 否则「编辑赛道」这种只改一个字段的保存，会把头像/简介全刷成空。
+                collected = {
+                    "avatar": "avatar",
+                    "desc": "desc",
+                    "verify": "verify",
+                    "province": "province",
+                    "city": "city",
+                    "api_type": "apiType",
+                    "qrcode": "qrcode",
+                    "last_publish_at": "lastPublishAt",
+                }
+                got_collected = False
+                for col, key in collected.items():
+                    if key in req:
+                        payload[col] = req.get(key) or ""
+                        got_collected = True
+                if "rfIndex" in req:
+                    try:
+                        payload["rf_index"] = float(req.get("rfIndex") or 0)
+                    except (TypeError, ValueError):
+                        payload["rf_index"] = 0
+                    got_collected = True
+                if "tags" in req:
+                    tags = req.get("tags") or []
+                    payload["tags_json"] = json.dumps(
+                        [str(t) for t in tags if str(t).strip()],
+                        ensure_ascii=False) if tags else ""
+                    got_collected = True
+                if got_collected:
+                    payload["collected_at"] = now_s
+
+                if aid:
+                    sets = ", ".join(f"{k}=?" for k in payload)
+                    conn.execute(f"UPDATE bench_accounts SET {sets}, updated_at=? WHERE id=?",
+                                 tuple(payload.values()) + (now_s, aid))
+                    conn.commit()
+                    out = {"ok": True, "id": aid, "updated": True}
+                else:
+                    cols = ", ".join(payload)
+                    qs = ", ".join("?" * len(payload))
+                    conn.execute(
+                        f"INSERT INTO bench_accounts ({cols}, created_at) VALUES ({qs}, ?)",
+                        tuple(payload.values()) + (now_s,))
+                    conn.commit()
+                    rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+                    out = {"ok": True, "id": rid, "created": True}
+
+        elif op == "delete-bench-account":
+            # 级联删文章（外键 ON DELETE CASCADE + PRAGMA foreign_keys=ON）
+            conn.execute("DELETE FROM bench_accounts WHERE id=?", (req.get("id"),))
+            conn.commit()
+            out = {"ok": True}
+
+        elif op == "list-bench-articles":
+            acc = req.get("accountId")
+            status = req.get("status")
+            sql = ("SELECT a.*, b.name AS account_name, b.platform AS platform "
+                   "FROM bench_articles a LEFT JOIN bench_accounts b ON b.id = a.account_id")
+            where, params = [], []
+            if acc:
+                where.append("a.account_id=?")
+                params.append(acc)
+            if status:
+                where.append("a.status=?")
+                params.append(status)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY a.id DESC"
+            rows = []
+            for r in conn.execute(sql, params):
+                d = dict(r)
+                d["topicIds"] = _json_list(d.pop("topic_ids", None))
+                d["facts"] = _json_list(d.pop("facts_json", None))
+                # 阅读数：上游不一定给，所以 null 就是 null，前端显示「阅读 —」。
+                # 别把它变成 0 —— 0 会被读成「没人看」，和「没这个数」是两件事。
+                d["readCount"] = d.get("read_count")
+                d["isImagePost"] = bool(d.get("is_image_post"))
+                # 列表不返回正文：一篇几千字，几十篇一起返回会把响应撑到几 MB。
+                d.pop("body_md", None)
+                rows.append(d)
+            out = {"ok": True, "articles": rows}
+
+        elif op == "get-bench-article":
+            row = conn.execute("SELECT * FROM bench_articles WHERE id=?", (req.get("id"),)).fetchone()
+            if not row:
+                out = {"ok": False, "error": "文章不存在"}
+            else:
+                d = dict(row)
+                d["topicIds"] = _json_list(d.pop("topic_ids", None))
+                d["facts"] = _json_list(d.pop("facts_json", None))
+                d["readCount"] = d.get("read_count")
+                d["isImagePost"] = bool(d.get("is_image_post"))
+                out = {"ok": True, "article": d}
+
+        elif op == "add-bench-article":
+            acc = req.get("accountId")
+            title = (req.get("title") or "").strip()
+            if not acc or not title:
+                out = {"ok": False, "error": "accountId 与 title 必填"}
+            else:
+                now_s = now()
+                body = req.get("body") or ""
+                import hashlib as _hl
+                h = _hl.sha1(body.encode("utf-8")).hexdigest() if body else ""
+                # 去重：同账号下正文指纹相同就更新，不新增
+                dup = None
+                if h:
+                    dup = conn.execute(
+                        "SELECT id FROM bench_articles WHERE account_id=? AND origin_hash=?",
+                        (acc, h)).fetchone()
+                cn = len([c for c in body if "\u4e00" <= c <= "\u9fff"])
+                if dup:
+                    # 重采同一篇只该刷新「从上游取回来的」字段。
+                    # digest / facts 是本地生成的分析结果 ——
+                    # 无脑写回就把已经蒸溜好的摘要冲掉了（实测过）。
+                    # 但「有 key 但值是空」不能算数：采集器永远传 digest: ''，
+                    # 所以只在「有值」时才覆盖，空值一律视为「别动」。
+                    sets = ["title=?", "url=?", "published_at=?", "word_count=?",
+                            "body_md=?", "updated_at=?"]
+                    vals = [title, req.get("url") or "", req.get("publishedAt") or "", cn, body, now_s]
+                    # 阅读数 / 贴图标都是「从上游取回来的」事实，跟着重采刷新。
+                    # 但阅读数上游可能不给（null）：这时不能写 0 把旧值冲掉 ——
+                    # 那等于用「没数据」覆盖「有数据」，卡片上会变成「阅读 0」。
+                    if req.get("readCount") is not None:
+                        sets.append("read_count=?")
+                        vals.append(int(req.get("readCount") or 0))
+                    if "isImagePost" in req:
+                        sets.append("is_image_post=?")
+                        vals.append(1 if req.get("isImagePost") else 0)
+                    if (req.get("digest") or "").strip():
+                        sets.append("digest=?")
+                        vals.append(req.get("digest") or "")
+                    if req.get("facts"):
+                        sets.append("facts_json=?")
+                        vals.append(json.dumps(req.get("facts") or [], ensure_ascii=False))
+                    vals.append(dup["id"])
+                    conn.execute("UPDATE bench_articles SET " + ", ".join(sets) + " WHERE id=?", vals)
+                    conn.commit()
+                    out = {"ok": True, "id": dup["id"], "updated": True}
+                else:
+                    conn.execute(
+                        "INSERT INTO bench_articles (account_id, title, url, published_at, word_count, "
+                        "body_md, digest, facts_json, status, origin_hash, read_count, is_image_post, "
+                        "crawled_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (acc, title, req.get("url") or "", req.get("publishedAt") or "", cn,
+                         body, req.get("digest") or "",
+                         json.dumps(req.get("facts") or [], ensure_ascii=False),
+                         "new", h,
+                         # 上游没给就存 NULL，不存 0 —— 0 是「有数据且为零」，NULL 是「没数据」。
+                         None if req.get("readCount") is None else int(req.get("readCount") or 0),
+                         1 if req.get("isImagePost") else 0,
+                         now_s))
+                    conn.commit()
+                    rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+                    out = {"ok": True, "id": rid, "created": True}
+                # 同步账号的文章计数
+                cnt = conn.execute("SELECT COUNT(*) AS c FROM bench_articles WHERE account_id=?",
+                                   (acc,)).fetchone()["c"]
+                conn.execute("UPDATE bench_accounts SET article_count=?, updated_at=? WHERE id=?",
+                             (cnt, now_s, acc))
+                conn.commit()
+
+        elif op == "set-bench-article":
+            did = req.get("id")
+            if not did:
+                out = {"ok": False, "error": "id required"}
+            else:
+                sets, params = [], []
+                for key, col in (("status", "status"), ("digest", "digest")):
+                    if key in req and req[key] is not None:
+                        sets.append(f"{col}=?")
+                        params.append(req[key])
+                if "topicIds" in req and req["topicIds"] is not None:
+                    sets.append("topic_ids=?")
+                    params.append(json.dumps(req["topicIds"], ensure_ascii=False))
+                if not sets:
+                    out = {"ok": False, "error": "没有要更新的字段"}
+                else:
+                    sets.append("updated_at=?")
+                    params.append(now())
+                    params.append(did)
+                    conn.execute(f"UPDATE bench_articles SET {', '.join(sets)} WHERE id=?", params)
+                    conn.commit()
+                    out = {"ok": True}
+
+        elif op == "delete-bench-article":
+            # 删之前先记下它属于哪个账号 —— 删完就查不到了，
+            # 而 article_count 是缓存在 bench_accounts 上的，不跟着减就会
+            # 显示「已采 1 篇」但列表里一篇都没有。add-bench-article 那边
+            # 每次都重算，这里也重算，两处口径一致。
+            row = conn.execute("SELECT account_id FROM bench_articles WHERE id=?",
+                               (req.get("id"),)).fetchone()
+            acc_of = row["account_id"] if row else None
+            conn.execute("DELETE FROM bench_articles WHERE id=?", (req.get("id"),))
+            if acc_of is not None:
+                cnt = conn.execute("SELECT COUNT(*) AS c FROM bench_articles WHERE account_id=?",
+                                   (acc_of,)).fetchone()["c"]
+                conn.execute("UPDATE bench_accounts SET article_count=?, updated_at=? WHERE id=?",
+                             (cnt, now(), acc_of))
+            conn.commit()
+            out = {"ok": True}
+
         elif op == "delete-style":
             conn.execute("UPDATE writing_styles SET status='archived', updated_at=? WHERE code=?",
                          (now(), req.get("code")))
@@ -2205,7 +3244,7 @@ def cmd_api(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="墨鱼创作工作台 SQLite 数据层")
+    ap = argparse.ArgumentParser(description="创作工作台 SQLite 数据层")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init").set_defaults(func=cmd_init)
@@ -2282,18 +3321,25 @@ def main():
 # 否则会出现「界面改了不生效」——这个坑踩过一次。
 
 ENV_KEY_MAP = {
-    "wechat1AppId": "WECHAT_1_APPID",
-    "wechat1AppSecret": "WECHAT_1_APPSECRET",
-    "wechat2AppId": "WECHAT_2_APPID",
-    "wechat2AppSecret": "WECHAT_2_APPSECRET",
-    "wechat3AppId": "WECHAT_3_APPID",
-    "wechat3AppSecret": "WECHAT_3_APPSECRET",
-    "wechat4AppId": "WECHAT_4_APPID",
-    "wechat4AppSecret": "WECHAT_4_APPSECRET",
-    "wechat5AppId": "WECHAT_5_APPID",
-    "wechat5AppSecret": "WECHAT_5_APPSECRET",
     "imageModelKey": "IMAGE_MODEL_API_KEY",
 }
+
+
+def env_key_for(setting_key):
+    """settings key → aws.env 变量名。返回 None 表示这个 key 不用写 env。
+
+    2026-12-01 改：原来 ENV_KEY_MAP 把 wechat1~5 的 10 个映射写死，
+    账号数一旦超过 5 就漏写 env —— 而 publish.py 只认 aws.env 里的
+    WECHAT_N_APPID，漏写就等于「界面配好了、发布时找不到号」。
+    改成按 wechat{N}AppId/AppSecret 的模式动态生成，任意 N 都覆盖。
+    """
+    if setting_key in ENV_KEY_MAP:
+        return ENV_KEY_MAP[setting_key]
+    m = re.match(r'^wechat(\d+)(AppId|AppSecret)$', setting_key)
+    if m:
+        n, kind = m.group(1), m.group(2)
+        return 'WECHAT_%s_%s' % (n, 'APPID' if kind == 'AppId' else 'APPSECRET')
+    return None
 
 
 def _sync_env_file(conn, patch):
@@ -2303,7 +3349,7 @@ def _sync_env_file(conn, patch):
 
     targets = {}
     for k in patch:
-        env_name = ENV_KEY_MAP.get(k)
+        env_name = env_key_for(k)
         if not env_name:
             continue
         row = conn.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
@@ -2315,14 +3361,10 @@ def _sync_env_file(conn, patch):
 
     # WORKSPACE 是模块级常量（脚本顶部已算好），直接用
     path = _os.path.join(WORKSPACE, "aws.env")
-    # 文件不存在也要写：新用户机器上 aws.env 本来就没有（敏感文件，不入库）。
-    # 早期这里直接 return 0，结果是「界面配好了密钥、settings 表也有值，
-    # 但 publish.py / image-gen.py 读的 aws.env 从头到尾没被创建」——
-    # 表现为发布时永远报「缺 AppID / AppSecret」，而界面上明明填了。
-    if _os.path.isfile(path):
-        lines = io.open(path, encoding="utf-8").read().split("\n")
-    else:
-        lines = []
+    if not _os.path.isfile(path):
+        return 0
+
+    lines = io.open(path, encoding="utf-8").read().split("\n")
     seen, out = set(), []
     for ln in lines:
         m = _re.match(r"^(\s*)([A-Z0-9_]+)\s*=", ln)

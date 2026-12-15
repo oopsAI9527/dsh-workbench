@@ -10,13 +10,8 @@ import json
 import os
 import re
 
-DST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                   "writing-dna", "mimeng")
+DST = r"C:\data\test\dsh-workbench\writing-dna\mimeng"
 RAW = os.path.join(DST, "raw")
-
-if not os.path.isdir(RAW):
-    raise SystemExit(f"语料目录不存在：{RAW}\n"
-                     "此脚本用于从原文语料重建 DNA；仓库只带分析结果，不带原文。")
 
 rows = []
 for f in sorted(os.listdir(RAW)):

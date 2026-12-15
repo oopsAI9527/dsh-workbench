@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""打包 dsh-workbench 插件 → dist/dsh-workbench-<版本>.zip
+"""打包插件 → dist/<包名>-<版本>.zip
 
     python tools/pack.py              # 只打包
     python tools/pack.py --dry-run    # 只列清单，不写文件
@@ -19,6 +19,7 @@
 版本号从 package.json 读，包内目录名与之一致。
 """
 
+import io
 import json
 import os
 import shutil
@@ -49,8 +50,11 @@ EXCLUDE_SNAPSHOTS = {
     "db.snapshot.json", "materials.snapshot.json", "xhs-hot.snapshot.json",
     "gzh-hot.snapshot.json", "sports.snapshot.json", "topics.generated.json",
     "vd744-analysis.json", "vd744-index.json", "img-catalog.json",
-    "gzh-deep-stats.json", "gzh-rank-summary.json",
+    "gzh-deep-stats.json", "gzh-rank-summary.json", "rss.snapshot.json",
 }
+# 路径级排除（相对插件根）。docs/screenshots 是早期留的旧截图，
+# 与 assets/ 里的正式截图重复，且已在 .gitignore 里 —— 包里不该有。
+EXCLUDE_PATHS = ("docs/screenshots",)
 # 根目录里没有扩展名但**必须**进包的文件（LICENSE 关乎第三方技能的授权声明）
 EXTRA_ROOT_FILES = {"LICENSE"}
 
@@ -85,7 +89,10 @@ def build_manifest():
         for ap, rel in walk_rel(p):
             if d == "lib" and os.path.basename(rel) in EXCLUDE_SNAPSHOTS:
                 continue
-            items.append((ap, os.path.join(d, rel)))
+            full = os.path.join(d, rel).replace(os.sep, "/")
+            if any(full.startswith(x + "/") for x in EXCLUDE_PATHS):
+                continue
+            items.append((ap, full))
     # ② 根目录散文件
     for f in sorted(os.listdir(PLUGIN)):
         ap = os.path.join(PLUGIN, f)
@@ -102,7 +109,9 @@ def build_manifest():
 def main():
     dry = "--dry-run" in sys.argv
     ver = version()
-    name = f"dsh-workbench-{ver}"
+    # 包名从 package.json 读，别硬编码：仓库名与 npm 包名可以不同
+    _pj = json.load(io.open(os.path.join(PLUGIN, "package.json"), encoding="utf-8"))
+    name = f"{_pj.get('name') or 'dsh-workbench'}-{ver}"
     out_zip = os.path.join(DIST, name + ".zip")
     stage = os.path.join(DIST, name)
 

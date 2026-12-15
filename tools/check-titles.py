@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""标题体检：按 10 条爆款公式的结构要求检查标题。
+"""标题体检：按 10 条标题公式的结构要求检查标题。
 
     python tools/check-titles.py drafts/xxx/draft.md      # 查一篇草稿的标题
     python tools/check-titles.py --topics                 # 查库里所有选题标题
@@ -9,7 +9,7 @@
 **只提示不阻断**（退出码恒为 0）：标题是创意活，硬拦会误杀好标题。
 但问题要具体指出来 —— 只说「不合格」等于没说。
 
-检查依据不是个人偏好，是《拆解了1万篇10W+文章》里反复强调的四件事：
+检查依据不是个人偏好，是下面四条被反复验证的规律：
   ① 不要用抽象词收尾（「本质」「格局」「算过账」——读者看完等于没看）
   ② 不要结论式（「不是X，是Y」把答案说了，不需要点进去）
   ③ 不要纯抽象主语（可读性/认知/逻辑开头，无法代入）
@@ -56,7 +56,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
 
-    print("标题体检（依据 10 条爆款公式的结构要求）")
+    print("标题体检（依据 10 条标题公式的结构要求）")
     print("=" * 60)
 
     total = bad = 0

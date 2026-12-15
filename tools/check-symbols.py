@@ -20,6 +20,7 @@
 无第三方依赖。
 """
 
+import argparse
 import io
 import os
 import re
@@ -94,16 +95,33 @@ def check_file(path):
                        '"': text.count('"'), "“": text.count(QUOTE_L)}}
 
 
+def rd_nonempty(path):
+    with open(path, encoding="utf-8") as stream:
+        return bool(stream.read().strip())
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    do_fix = "--fix" in sys.argv
-    if not args:
-        print(__doc__)
-        return 2
-    d = args[0]
-    if not os.path.isdir(d):
-        print(f"  目录不存在: {d}")
-        return 2
+    parser = argparse.ArgumentParser()
+    parser.add_argument('directory')
+    parser.add_argument('--fix', action='store_true')
+    parser.add_argument('--stage', choices=['draft', 'review', 'layout'])
+    parser.add_argument('--files', nargs='+', help='本次定稿产生的暂存文件')
+    args = parser.parse_args()
+    d = args.directory
+    do_fix = args.fix
+    files = args.files or [os.path.join(d, f) for f in FILES
+                           if args.stage not in ('draft', 'review') or f == 'draft.md']
+    required = args.files or [os.path.join(d, 'draft.md')]
+    if args.stage == 'layout':
+        html = os.path.join(d, 'article.html')
+        required.append(html)
+    for path in required:
+        if not os.path.isfile(path) or not rd_nonempty(path):
+            print(f'缺少有效产物 {path}')
+            return 2
+    if args.stage == 'layout' and os.stat(html).st_mtime_ns < os.stat(required[0]).st_mtime_ns:
+        print('排版产物早于当前稿件，请重新定稿')
+        return 1
 
     if do_fix:
         print("=== 自动修复 ===")
@@ -120,8 +138,8 @@ def main():
 
     print(f"\n=== 符号检查 · {os.path.basename(d.rstrip(os.sep))} ===")
     total = 0
-    for f in FILES:
-        r = check_file(os.path.join(d, f))
+    for path in files:
+        r = check_file(path)
         if r is None:
             continue
         total += len(r["problems"])
