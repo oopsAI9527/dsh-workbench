@@ -1,6 +1,6 @@
 # dsh-moyu-workbench · 墨鱼创作工作台
 
-**当前版本：`0.2.7`**　[![npm](https://img.shields.io/npm/v/dsh-moyu-workbench.svg)](https://www.npmjs.com/package/dsh-moyu-workbench)
+**当前版本：`0.3.0`**　[![npm](https://img.shields.io/npm/v/dsh-moyu-workbench.svg)](https://www.npmjs.com/package/dsh-moyu-workbench)
 
 DeepSeek Harness（DSH）桌面端插件，给公众号作者用：从找选题到发进草稿箱，一条龙。
 
@@ -15,7 +15,7 @@ DeepSeek Harness（DSH）桌面端插件，给公众号作者用：从找选题�
 
 |项目|说明|
 |-|-|
-|版本|`0.2.7`|
+|版本|`0.3.0`|
 |装在哪|DSH 桌面端插件（先装 DSH，再装它）|
 |适合谁|公众号运营、自媒体作者、内容团队|
 |有什么|三块：**公众号**、**绘图**、**技能库**，侧栏一个入口，顶部切换|
@@ -267,7 +267,7 @@ npm install dsh-moyu-workbench --registry=https://registry.npmmirror.com
 从仓库根目录或 Releases 下载 zip，解压到任意目录：
 
 ```bash
-cd dsh-workbench-0.2.7
+cd dsh-moyu-workbench-0.3.0
 python install.py
 ```
 
